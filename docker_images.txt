@@ -190,6 +190,8 @@ rafaelnalin/r-ver-openblas:latest
 rasa/rasa:latest
 rasa/rasa:2.8.15
 rasa/rasa-x:latest
+ratpac/ratpac-two:v*
+ratpac/ratpac-two:main
 relugzosiraba/kwant_adaptive:v1
 relugzosiraba/juqbox_env:v1
 relugzosiraba/juqbox_env:v2
