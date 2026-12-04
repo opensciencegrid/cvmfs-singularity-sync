@@ -44,6 +44,7 @@ import dockerhub
 import cleanup
 import sqlitedict
 import glob
+import time
 
 DOCKER_CREDS = dict()
 
@@ -280,11 +281,14 @@ def get_tags(username, repo, registry=None, auth=None):
         tag_names.append(tag['name'])
     return tag_names
 
-def publish_txn():
+def publish_txn(image=None):
     global _in_txn
     if _in_txn:
         _in_txn = False
-        return os.system("cvmfs_server publish singularity.opensciencegrid.org")
+        start = time.monotonic()
+        retval = os.system("cvmfs_server publish singularity.opensciencegrid.org")
+        print("cvmfs_server publish image=%s seconds=%.1f rc=%d" % (image, time.monotonic() - start, retval))
+        return retval
     return 0
 
 
@@ -426,13 +430,13 @@ def publish_image(image, singularity_rootfs, registry, doauth, manifest_cache, b
     # If the image has already been staged, simply return.
     if os.path.exists(image_dir):
         make_final_symlink(image_dir, singularity_rootfs, namespace, repo_name, repo_tag)
-        return publish_txn()
+        return publish_txn(image)
     else:
         print("Image dir, %s, does not exist; triggering CVMFS mount." % image_dir)
         retval = start_txn(singularity_rootfs)
         if os.path.exists(image_dir):   # Same as above
             make_final_symlink(image_dir, singularity_rootfs, namespace, repo_name, repo_tag)
-            return publish_txn()
+            return publish_txn(image)
         if retval:
             return retval
         try:
@@ -471,8 +475,9 @@ def publish_image(image, singularity_rootfs, registry, doauth, manifest_cache, b
         build_target = image_dir
 
     print("Calling singularity to build sandbox from image")
+    start = time.monotonic()
     try:
-        subprocess.check_call(
+        proc = subprocess.run(
             ['singularity', '--silent', 'build',
              '--disable-cache=true', # Images are only downloaded once
              '--force',              # Don't get stuck at a prompt if the target somehow exists
@@ -480,6 +485,8 @@ def publish_image(image, singularity_rootfs, registry, doauth, manifest_cache, b
              '--sandbox',
              build_target, 'docker://' + image],
             env=singularity_env)
+        print("singularity build image=%s seconds=%.1f rc=%d" % (image, time.monotonic() - start, proc.returncode))
+        proc.check_returncode()
     except BaseException:
         # Clean up partial build artifacts in the alternative build root
         if build_dir and os.path.exists(build_target):
@@ -509,7 +516,7 @@ def publish_image(image, singularity_rootfs, registry, doauth, manifest_cache, b
 
     make_final_symlink(image_dir, singularity_rootfs, namespace, repo_name, repo_tag)
     # Publish CVMFS as necessary.
-    return publish_txn()
+    return publish_txn(image)
 
 def verify_image(image, registry, doauth, manifest_cache):
 
