@@ -659,6 +659,8 @@ ghcr.io/dev-ved30/oracle:main
 ghcr.io/gmzsebastian/fleet:latest
 # jax-snana — SNANA supernova simulation and light-curve fitting in JAX
 ghcr.io/mattgrayling/jax-snana:latest
+# survey-sim — Survey cadence and efficiency simulation suite
+ghcr.io/nuclear-multimessenger-astronomy/survey-sim:latest
 
 #intel
 intel/oneapi-hpckit
