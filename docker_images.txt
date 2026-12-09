@@ -179,6 +179,7 @@ nathanjmcl/gpaw-vdw-repository:latest
 nipy/mindboggle
 nkern/21cmfast_env
 npanicker/r-desolve:*
+npanicker/spades:*
 npavlovikj/prokevo:latest
 npcooley/heron:latest
 npcooley/esm:*
