@@ -282,6 +282,8 @@ pycbc/pycbc-el8:v2.3.*
 pycbc/pycbc-el8:v2.8.*
 pycbc/pycbc-el8:v2.11.*
 pycbc/pycbc-el8:latest
+pycbc/pycbc-el10:v2.11.*
+pycbc/pycbc-el10:latest
 
 # CMS worker node
 bbockelm/cms:rhel6
