@@ -1,6 +1,6 @@
 # Read-only status interface for cvmfs-singularity-sync
 
-Status: implemented (recorder, CLI, S3 exporter, dashboard). The dashboard page is served from GitHub Pages and fetches `status.json` from S3 (section 6.3); S3-only hosting remains supported. Prometheus metrics are a possible follow-up.
+Status: implemented (recorder, CLI, S3 exporter, dashboard). The dashboard page is served from GitHub Pages and fetches `status.json` from S3 (section 6.3); S3-only hosting remains supported. The page's charts use Chart.js, loaded from jsDelivr with Subresource Integrity (section 6.2). Prometheus metrics are a possible follow-up.
 
 ## 1. Goals
 
@@ -256,18 +256,37 @@ Other subcommands: `recent [--all] [-n N]`, `runs [-n N]`, `image NAME` (one ima
 
 The script resolves it against the page URL. The default, `status.json`, means "next to the page", which is what S3-only hosting and the local demo use. The Pages build replaces it with the absolute URL of the bucket object (section 6.3). There is deliberately no query-string override, so nobody can craft a link that shows other data under the project's domain.
 
-Content:
+Content, top to bottom:
 
-1. Header: state pill (Running, Running with cleanup, Idle, Interrupted, Possibly stuck, plus Loading and Unavailable before the first data), "updated N ago", theme toggle.
-2. Current image: name, source entry and tag position, phase steps, a large live timer for the current phase, total time on the image, and a meter comparing the build so far with the last build of the same image.
-3. Run progress: elapsed, time left, entry progress bar, counts.
-4. Up next (grouped: the rest of the current wildcard, then later entries; when idle, "First up in the next run" lists the start of the latest run's list); recently published (with build, publish, size); failing images (last error under the name, how long it has failed, consecutive failed runs); all recent checks.
-5. Statistics with a 24 h / 7 d / 30 d switch: runs, median run time, images built, median build and publish times, failing images.
-6. Charts: images published per day (stacked built / linked) and median run duration per day, each with hover tooltips and a table view.
-7. Slowest builds, most rebuilt images, new list entries and time until available, recent runs.
-8. Footer: where the data comes from.
+1. Header: repository name, "updated N ago", a "Pause updates" button, the state pill (Running, Running with cleanup, Idle, Interrupted, Possibly stuck, plus Loading and Unavailable before the first data) and the theme toggle (auto, light, dark).
+2. Search: "Find an image or list entry". It matches part of an image name against `entries.json` (section 5.1), which the page fetches the first time someone types and keeps for 5 minutes. Each match shows the image with its status, when it was last checked, built or linked, and its CVMFS path (with a button to copy it); a failing image shows its last error with a plain-language cause, and a name that is not in the list says so and links to how to add it. Without `entries.json` the search covers only the images shown on the page. The field is disabled until the first status data has arrived.
+3. Banners: a refresh that failed after data was shown, data more than 5 minutes old, and a schema newer than the page knows.
+4. "Needs attention", only when something is abnormal: a possibly stuck phase, an interrupted run or one that ended with an error, images that started failing in the latest run.
+5. The current state: "Current image" (name, source entry and tag position, phase steps, a live timer for the phase, total time on the image, and a meter comparing the build so far with the last build of the same image) with "Run #N" (elapsed, time left, entry progress bar, counts) while running; "Last run #N" when idle.
+6. "Up next" (grouped: the rest of the current wildcard, then later entries; when idle, "First up in the next run") and "Recently added to the list" with the time until each entry became available.
+7. "Recently published": images built or linked into CVMFS, with build, publish and size.
+8. "Failing images": last error under the name with its cause, how long it has failed and how many runs in a row, new failures first.
+9. History: "Statistics" tiles with a 24 h / 7 d / 30 d switch, the two charts below, "Slowest builds", "Rebuilt most often", "Recent runs" and "All recent checks". On phones these cards are disclosures, closed until opened.
+10. Footer: refresh note, links (how to add an image, the image list, report a problem, the repository), a glossary of the terms, and where the data comes from.
 
-All data is inserted with `textContent`, never as HTML. The page follows the OS light or dark setting and can be switched by hand.
+**Charts.** Images published per day (stacked built and linked, today's partial bar lighter with a dashed outline) and median run duration per day (a line with gaps for days without runs and the latest value at its end). They are drawn by Chart.js 4.6.3 (MIT license) from `https://cdn.jsdelivr.net/npm/chart.js@4.6.3/dist/chart.umd.min.js`, the only resource the page loads from anywhere else. The script tag is pinned to that version, carries a Subresource Integrity hash (`integrity="sha384-..."`, `crossorigin="anonymous"`) and is `async`, placed after the page script, so it never delays the first render. A viewer's browser fetches it from `cdn.jsdelivr.net`, and refuses it if the bytes do not match the hash. Nothing is vendored: no Chart.js file is in the repository, and there is no build step or package manager.
+
+- The page never waits for the library. Cards and tables render as soon as `status.json` arrives; each chart draws when Chart.js has loaded, which may be before or after the first data. If the script fails (network error, blocked host, integrity mismatch) or has not loaded after 10 seconds, each chart slot shows "Charts could not be loaded; the table below has the same numbers." and its "Show as table" opens by default (once; the reader can close it). If the script arrives later, the charts draw and the note goes away.
+- Colours, fonts and sizes come from the page's CSS custom properties, read when a chart is drawn and again when the theme button or the OS light and dark setting changes, so the charts follow the theme without a reload. There is no animation.
+- A refresh updates the existing chart instances in place (new data, `update('none')`). The chart moves with the card that holds it when the page rebuilds that card, so an open tooltip, an open table and the rest of the reader's state survive refreshes. A chart is only created on an attached canvas that has a width (a card that is closed in an engine that gives it none draws when it is opened).
+- Tooltips are the page's own tooltip box, fed by Chart.js's hover search: the whole day under the pointer, no need to hit a bar or a point. A mouse shows it while hovering; a tap shows it and keeps it until a tap elsewhere, Escape or a scroll.
+- Accessibility: each canvas has `role="img"` and an `aria-label` that summarises the data (totals, the busiest day; latest value and range). A canvas cannot be walked with the keyboard, so "Show as table" under each chart is the accessible path: a native disclosure with the same numbers for every day, reachable with the keyboard.
+
+**Upgrading Chart.js.** Change the version in the script URL, recompute the hash from the npm package and put it in the `integrity` attribute:
+
+```
+npm pack chart.js@X.Y.Z && tar -xzf chart.js-X.Y.Z.tgz
+openssl dgst -sha384 -binary package/dist/chart.umd.min.js | openssl base64 -A    # prefix the output with sha384-
+```
+
+then update `CHART_URL` and `CHART_INTEGRITY` in `tests/test_dashboard.py`. The static tests check the tag against those constants, and the CI step "Check the Chart.js integrity hash in the dashboard" (`.github/workflows/status-tests.yml`) downloads that version from the npm registry and fails if its hash is not the one in the page. A wrong hash would otherwise show up only as the table fallback. Look at the charts once in a browser after an upgrade: the options the page uses are the documented Chart.js 4 ones, but a major version needs a read of the migration notes.
+
+All data is inserted with `textContent`, never as HTML (Chart.js draws on canvas from numbers and strings the page passes it). The page follows the OS light or dark setting and can be switched by hand.
 
 **Fetching and polling.**
 
@@ -332,11 +351,22 @@ Not used for live status, and why:
 
 | State | Raw | gzip -9 |
 |---|---|---|
-| running | 24.8 KB | 5.0 KB |
-| idle | 22.5 KB | 4.4 KB |
-| stuck | 24.8 KB | 5.0 KB |
+| running | 25.2 KB | 5.1 KB |
+| idle | 23.4 KB | 4.5 KB |
+| stuck | 25.2 KB | 5.1 KB |
 
-The largest sections are `recent_changes` (6.8 KB), `recent` (5.1 KB), `stats` (4.8 KB), `runs` (3.3 KB) and `failing` (2.7 KB). Every list is capped (25 recent, 10 next, 15 runs, 20 failing, 30 days) and error strings are cut to 200 characters, so the file does not grow with history. A pessimistic worst case (every capped list full, every error at 200 characters) is about 40 KB raw, about 8 KB gzipped, which downloads in well under a second on any connection.
+The largest sections are `recent_changes` (7.3 KB), `stats` (5.4 KB), `recent` (5.4 KB), `runs` (4.0 KB) and `failing` (2.8 KB). Every list is capped (25 recent, 10 next, 15 runs, 20 failing, 30 days) and error strings are cut to 200 characters, so the file does not grow with history. A pessimistic worst case (every capped list full, every error at 200 characters) is about 40 KB raw, about 8 KB gzipped, which downloads in well under a second on any connection.
+
+What a viewer downloads:
+
+| File | Raw | gzip | When |
+|---|---|---|---|
+| `index.html` (page, styles and script) | 148 KB | 42 KB | on a visit; GitHub Pages serves it gzipped and revalidates it |
+| Chart.js 4.6.3 (`chart.umd.min.js`, from jsDelivr) | 222 KB | about 75 KB | the first visit; the browser caches it, because the URL names one immutable version |
+| `status.json` | about 25 KB | about 5 KB | every 30 seconds while the tab is visible (a `304` when unchanged) |
+| `entries.json` | 369 KB (588 entries) | 34 KB | the first time someone searches; cached for 5 minutes |
+
+The page was 140 KB raw and 39 KB gzipped before the charts moved to Chart.js; the hand-written chart code it replaced is gone, so the page grew by about 8 KB raw and 3 KB gzipped for the new chart setup. A first visit is therefore about 120 KB gzipped (page, Chart.js and the first `status.json`); a repeat visit costs the page revalidation and the polls. The page does not wait for Chart.js, so on a slow connection the cards and tables appear first and the charts follow.
 
 So file size does not justify a loading state. The loading skeleton and the first-load error state exist because the first request now goes to a different host, and the likely failures (CORS rule missing or wrong origin, bucket unreachable, wrong URL configured) would otherwise leave the page blank. They are for cross-origin failures, not for size.
 
@@ -383,7 +413,7 @@ python3 -m http.server -d /tmp/site 8000
 
 `demo_data.py` replays 30 days of simulated runs through the real recorder API, using names from `docker_images.txt`. All of its data is simulated.
 
-Tests: `python3 -m unittest discover -s tests -v` (needs `requests furl sqlitedict` for the sync integration test and `boto3 moto` for the S3 tests; each is skipped if missing; the dashboard tests need Node). CI runs them in `.github/workflows/status-tests.yml`.
+Tests: `python3 -m unittest discover -s tests -v` (needs `requests furl sqlitedict` for the sync integration test and `boto3 moto` for the S3 tests; each is skipped if missing; the dashboard tests need Node). CI runs them in `.github/workflows/status-tests.yml`, which also checks that the Chart.js integrity hash in the page matches the package on the npm registry (section 6.2).
 
 ## 9. Alternatives considered
 

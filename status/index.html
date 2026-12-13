@@ -19,6 +19,10 @@
   elsewhere (GitHub Pages) the tag holds the absolute URL of the data and that
   host needs a CORS rule for this page's origin.  There is no API and nothing
   to write to.  All data is inserted with textContent, never as HTML.
+
+  The two charts are drawn by Chart.js, the only thing the page loads from elsewhere: one script tag
+  at the end of the page, from cdn.jsdelivr.net, pinned to a version and checked with a
+  Subresource Integrity hash.  The page works without it (the charts fall back to their tables).
 -->
 <style>
   :root {
@@ -452,11 +456,11 @@
   .tile .v { font-size: var(--fs-7); font-weight: 600; margin-top: 4px; letter-spacing: -0.01em; }
   .tile .s { font-size: var(--fs-2); color: var(--ink-2); margin-top: 2px; }
 
-  .chart svg { display: block; max-width: 100%; height: auto; overflow: visible; }
   .chart-slot { min-height: 220px; }
-  .chart text { fill: var(--ink-2); font-size: var(--fs-1); font-family: var(--sans); }
-  .chart text.end-label { fill: var(--ink); font-weight: 600; }
-  .chart .hit:focus-visible { outline: 2px solid var(--series-1); outline-offset: -2px; }
+  .chart-slot[data-state="failed"] { min-height: 0; }
+  .chart-box { position: relative; height: 220px; }
+  .chart-box canvas { display: block; }
+  .chart-fallback { font-size: var(--fs-2); color: var(--ink-2); margin: 0; }
   .chart-intro { margin-bottom: 6px; }
   @media (min-width: 761px) { .chart-intro { min-height: 4.4em; } }
   .legend { display: flex; gap: 14px; font-size: var(--fs-2); color: var(--ink-2); margin-bottom: 4px; }
@@ -681,8 +685,6 @@ let pollTimer = null;
 let statsWindow = localStorage.getItem('statsWindow') || '24h';
 let openKeys = new Set();    // data-key of the details elements that are open, read before each render
 const openRows = new Set();  // keys of the expandable rows (disclosure buttons) that are open
-let restoringFocus = false;  // true while focus is put back after a rebuild (no tooltip for that)
-const chartActive = {};      // chart key -> index of the bar that holds the roving tab stop
 let feedGen = null;          // generated_at (seconds) of the newest data received, shown or not
 let paused = false;          // the reader paused updates
 let pending = null;          // newest data received but not shown (paused, or the reader is busy)
@@ -710,13 +712,6 @@ function h(tag, props, ...children) {
     el.append(c instanceof Node ? c : document.createTextNode(String(c)));
   }
   markNone(el);
-  return el;
-}
-
-function s(tag, attrs, ...children) {
-  const el = document.createElementNS(SVGNS, tag);
-  for (const [k, v] of Object.entries(attrs || {})) el.setAttribute(k, v);
-  for (const c of children.flat()) if (c) el.append(c instanceof Node ? c : document.createTextNode(String(c)));
   return el;
 }
 
@@ -987,11 +982,13 @@ function toggleDisclosure(btn, key) {
 // ---------------------------------------------------------------- tooltip
 
 const tip = document.getElementById('tip');
-let tipClear = null;   // un-highlights the bar that owns the tooltip
-let tipAt = null;      // where the tooltip is anchored: {mouse, x, y} or {el}
+let tipClear = null;   // clears the chart that owns the tooltip (its crosshair or highlight)
+let tipAt = null;      // where the tooltip is anchored, in viewport pixels: {x, y}
 
 function showTip(at, title, rows, clear) {
-  if (tipClear && tipClear !== clear) tipClear();
+  const previous = tipClear;
+  tipClear = null;
+  if (previous && previous !== clear) previous();
   tipClear = clear || null;
   tipAt = at;
   tip.replaceChildren(h('div', { class: 't', text: title }),
@@ -1005,14 +1002,13 @@ function showTip(at, title, rows, clear) {
 function positionTip() {
   if (!tipAt) return;
   const r = tip.getBoundingClientRect();
-  let x, y;
-  if (tipAt.mouse) { x = tipAt.x + 14; y = tipAt.y - r.height - 10; }
-  else { const b = tipAt.el.getBoundingClientRect(); x = b.right + 8; y = b.top; }
+  let x = tipAt.x + 14, y = tipAt.y - r.height - 10;
   if (x + r.width > innerWidth - 8) x = Math.max(8, x - r.width - 28);
   y = Math.max(8, Math.min(y, innerHeight - r.height - 8));
   tip.style.left = x + 'px'; tip.style.top = y + 'px';
 }
 
+// Hide the tooltip and clear the chart that owned it (Escape, a tap elsewhere, a scroll).
 function hideTip() {
   tip.style.display = 'none';
   const clear = tipClear;
@@ -1020,20 +1016,22 @@ function hideTip() {
   if (clear) clear();
 }
 
-function hideTipFor(clear) { if (tipClear === clear) hideTip(); }
+// A chart reports that its own tooltip went away (the pointer left it): only the box is hidden.
+function releaseTip(clear) {
+  if (tipClear !== clear) return;
+  tip.style.display = 'none';
+  tipClear = null; tipAt = null;
+}
 
 function tipVisible() { return tip.style.display === 'block'; }
 
-// Escape closes the tooltip; a tap or click anywhere that is not a chart bar closes a tooltip
-// that a tap left open.
+// Escape closes the tooltip; a tap or click anywhere that is not a chart closes a tooltip that a
+// tap left open. Scrolling closes it too, because it is anchored to the chart on screen.
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && tipVisible()) hideTip(); });
 document.addEventListener('pointerdown', e => {
-  if (tipVisible() && !(e.target.closest && e.target.closest('.hit'))) hideTip();
+  if (tipVisible() && !(e.target.closest && e.target.closest('.chart-box'))) hideTip();
 }, true);
-addEventListener('scroll', () => {
-  if (!tipVisible()) return;
-  if (tipAt && tipAt.el) positionTip(); else hideTip();
-}, { passive: true });
+addEventListener('scroll', () => { if (tipVisible()) hideTip(); }, { passive: true });
 
 // ---------------------------------------------------------------- sections
 
@@ -1657,169 +1655,378 @@ function dayLabel(date) {
   return new Date(date + 'T12:00:00Z').toLocaleDateString(undefined, { month: 'short', day: 'numeric', timeZone: 'UTC' });
 }
 
-function roundedTop(x, y, w, hgt, r) {
-  r = Math.min(r, w / 2, hgt);
-  return `M${x},${y + hgt}V${y + r}Q${x},${y} ${x + r},${y}H${x + w - r}Q${x + w},${y} ${x + w},${y + r}V${y + hgt}Z`;
+// ---------------------------------------------------------------- charts
+
+// The two charts are drawn by Chart.js, which the script tag at the end of the page loads from a
+// CDN (pinned version, Subresource Integrity). The page never waits for it: cards and tables are
+// drawn at once, and each chart slot draws when the library is there. When the library cannot be
+// loaded the slots say so and their tables open.
+const CHART_WAIT_MS = 10000;
+const CHART_FALLBACK_NOTE = 'Charts could not be loaded; the table below has the same numbers.';
+let chartsState = typeof Chart === 'function' ? 'ready' : 'loading';   // loading | ready | failed
+const charts = new Map();           // chart key -> {chart, box, canvas, model, theme, active, clear}
+const tableDefaulted = new Set();   // table views that were opened because the charts failed
+
+// Colours and the font come from the page's custom properties, read each time a chart is drawn
+// or the theme changes.
+function chartTheme() {
+  const cs = getComputedStyle(document.documentElement);
+  const v = name => cs.getPropertyValue(name).trim();
+  return {
+    s1: v('--series-1'), s2: v('--series-2'), grid: v('--grid'), baseline: v('--baseline'),
+    ink: v('--ink'), ink2: v('--ink-2'), surface: v('--surface'), wash: v('--wash'),
+    family: v('--sans'), size: parseFloat(v('--fs-1')),
+  };
 }
 
-// Each chart is one Tab stop (roving tabindex): Left and Right move between bars, Home and End
-// jump to the first and last. `describe(i)` gives the tooltip and the highlight for bar i; the
-// tooltip follows the active bar. Pointer events cover mouse, touch and pen: a mouse shows the
-// tooltip while hovering, a tap shows it and keeps it until a tap elsewhere or Escape.
-function wireBars(svg, key, hits, describe) {
-  let active = chartActive[key] === undefined ? hits.length - 1 : Math.min(chartActive[key], hits.length - 1);
-  hits.forEach((hit, i) => {
-    const d = describe(i);
-    const clear = d.off;
-    const present = at => { d.on(); showTip(at, d.title, d.rows, clear); };
-    hit.setAttribute('tabindex', i === active ? '0' : '-1');
-    hit._present = () => present({ el: hit });
-    hit.addEventListener('pointermove', e => {
-      if (e.pointerType === 'mouse') present({ mouse: true, x: e.clientX, y: e.clientY });
-    });
-    hit.addEventListener('pointerleave', e => { if (e.pointerType === 'mouse') hideTipFor(clear); });
-    hit.addEventListener('pointerdown', e => { if (e.pointerType !== 'mouse') present({ el: hit }); });
-    hit.addEventListener('focus', () => {
-      hits[active].setAttribute('tabindex', '-1');
-      active = i; chartActive[key] = i;
-      hit.setAttribute('tabindex', '0');
-      if (!restoringFocus) present({ el: hit });
-    });
-    hit.addEventListener('blur', () => hideTipFor(clear));
-  });
-  svg.addEventListener('keydown', e => {
-    const i = hits.indexOf(e.target);
-    if (i < 0) return;
-    let j;
-    if (e.key === 'ArrowLeft') j = i - 1;
-    else if (e.key === 'ArrowRight') j = i + 1;
-    else if (e.key === 'Home') j = 0;
-    else if (e.key === 'End') j = hits.length - 1;
-    else return;
-    e.preventDefault();
-    j = Math.max(0, Math.min(hits.length - 1, j));
-    if (j !== i) hits[j].focus();
-  });
+// The same colour at a lower opacity (today's partial bar); the tokens are six digit hex.
+function withAlpha(color, alpha) {
+  const m = /^#([0-9a-f]{6})$/i.exec(color);
+  if (!m) return color;
+  const n = parseInt(m[1], 16);
+  return 'rgba(' + (n >> 16) + ',' + ((n >> 8) & 255) + ',' + (n & 255) + ',' + alpha + ')';
 }
 
-function hitRect(key, i, attrs, label) {
-  return s('rect', Object.assign({ class: 'hit', fill: 'transparent', role: 'img', 'aria-label': label,
-    'data-key': 'bar-' + key + '-' + i }, attrs));
-}
-
-function publishedChart(days, W, today) {
-  const H = 220, m = { l: 34, r: 6, t: 10, b: 24 };
-  const iw = W - m.l - m.r, ih = H - m.t - m.b;
-  const band = iw / days.length, bw = Math.min(24, Math.max(3, band - 4));
-  const sc = niceScale(Math.max(1, ...days.map(d => d.built + d.relinked)), COUNT_STEPS);
-  const max = sc.top;
-  const y = v => m.t + ih - (v / max) * ih;
-  const every = band * 7 >= 56 ? 7 : 14;
-  const svg = s('svg', { viewBox: `0 0 ${W} ${H}`, width: W, height: H, role: 'group', 'aria-label': 'Images published per day, last 30 days' });
-  for (let i = 0; i <= sc.n; i++) {
-    const v = sc.step * i, yy = y(v);
-    svg.append(s('line', { x1: m.l, x2: W - m.r, y1: yy, y2: yy, stroke: i === 0 ? 'var(--baseline)' : 'var(--grid)', 'stroke-width': 1 }));
-    svg.append(s('text', { x: m.l - 6, y: yy + 3.5, 'text-anchor': 'end' }, fmtNum(v)));
+// Everything a chart needs from the data, computed when the section is built (so bad data fails
+// the render before anything is committed) and used for drawing, tooltips and the aria-label.
+function chartModel(key, days, today) {
+  const m = { key, days, today, labels: days.map(d => dayLabel(d.date)) };
+  if (key === 'published') {
+    const sc = niceScale(Math.max(1, ...days.map(d => d.built + d.relinked)), COUNT_STEPS);
+    m.step = sc.step; m.top = sc.top;
+    m.series = [days.map(d => d.built), days.map(d => d.relinked)];
+    const built = days.reduce((a, d) => a + d.built, 0), linked = days.reduce((a, d) => a + d.relinked, 0);
+    let best = null;
+    days.forEach(d => { if (d.built + d.relinked > 0 && (!best || d.built + d.relinked > best.built + best.relinked)) best = d; });
+    m.label = 'Images published per day, last 30 days: ' + (best
+      ? fmtNum(built) + ' built and ' + fmtNum(linked) + ' linked in total, most on ' + dayLabel(best.date)
+        + ' (' + fmtNum(best.built + best.relinked) + ')'
+      : 'none published');
+  } else {
+    const vals = days.map(d => d.run_p50_s);
+    const known = vals.filter(v => v !== null);
+    const sc = niceScale(Math.max(1, ...known) / 60, MINUTE_STEPS);
+    m.step = sc.step * 60; m.top = sc.top * 60;
+    m.last = -1;
+    vals.forEach((v, i) => { if (v !== null) m.last = i; });
+    // The second series is invisible: it has a point on every day, so hovering a day without a
+    // run still finds that day (a null point is skipped by the hover search).
+    m.series = [vals, days.map(() => 0)];
+    m.label = 'Median run time per day, last 30 days: ' + (known.length
+      ? 'latest ' + fmtDur(vals[m.last], true) + ', range ' + fmtDur(Math.min(...known), true) + ' to ' + fmtDur(Math.max(...known), true)
+      : 'no completed runs');
   }
-  const hits = [];
-  days.forEach((d, i) => {
-    const x = m.l + i * band + (band - bw) / 2;
-    const hb = (d.built / max) * ih, hr = (d.relinked / max) * ih;
-    const base = m.t + ih;
-    const partial = d.date === today;
-    // Today is not over, so its bar is drawn lighter with a dashed edge.
-    const look = color => partial
-      ? { fill: color, 'fill-opacity': 0.3, stroke: color, 'stroke-width': 1.5, 'stroke-dasharray': '3 2' }
-      : { fill: color };
-    if (d.built > 0) {
-      svg.append(d.relinked > 0
-        ? s('rect', Object.assign({ x, y: base - hb, width: bw, height: hb }, look('var(--series-1)')))
-        : s('path', Object.assign({ d: roundedTop(x, base - hb, bw, hb, 4) }, look('var(--series-1)'))));
-    }
-    if (d.relinked > 0) {
-      const top = base - hb - (d.built > 0 ? 2 : 0) - hr;
-      svg.append(s('path', Object.assign({ d: roundedTop(x, top, bw, hr, 4) }, look('var(--series-2)'))));
-    }
-    if (i % every === (days.length - 1) % every) {
-      svg.append(s('text', { x: x + bw / 2, y: H - 6, 'text-anchor': 'middle' }, dayLabel(d.date)));
-    }
-    const when = dayLabel(d.date) + (partial ? ' (today so far)' : '');
-    const hit = hitRect('published', i, { x: m.l + i * band, y: m.t, width: band, height: ih },
-      when + ': ' + fmtNum(d.built) + ' built, ' + fmtNum(d.relinked) + ' linked');
-    hits.push(hit);
-  });
-  hits.forEach(hit => svg.append(hit));
-  wireBars(svg, 'published', hits, i => {
-    const d = days[i];
-    return {
-      title: dayLabel(d.date) + (d.date === today ? ' (today so far)' : ''),
-      rows: [['Built', fmtNum(d.built), 'var(--series-1)'], ['Linked', fmtNum(d.relinked), 'var(--series-2)'],
-        ['Total', fmtNum(d.built + d.relinked)]],
-      on: () => hits[i].setAttribute('fill', 'var(--wash)'),
-      off: () => hits[i].setAttribute('fill', 'transparent'),
-    };
-  });
-  return svg;
+  return m;
 }
 
-function runTimeChart(days, W, today) {
-  const H = 220, m = { l: 44, r: 44, t: 10, b: 24 };
-  const iw = W - m.l - m.r, ih = H - m.t - m.b;
-  const vals = days.map(d => d.run_p50_s);
-  const sc = niceScale(Math.max(1, ...vals.filter(v => v !== null)) / 60, MINUTE_STEPS);
-  const max = sc.top * 60;
-  const x = i => m.l + (iw * i) / Math.max(1, days.length - 1);
-  const y = v => m.t + ih - (v / max) * ih;
-  const every = (iw / Math.max(1, days.length - 1)) * 7 >= 56 ? 7 : 14;
-  const svg = s('svg', { viewBox: `0 0 ${W} ${H}`, width: W, height: H, role: 'group', 'aria-label': 'Median run duration per day, last 30 days' });
-  for (let i = 0; i <= sc.n; i++) {
-    const v = sc.step * i * 60, yy = y(v);
-    svg.append(s('line', { x1: m.l, x2: W - m.r, y1: yy, y2: yy, stroke: i === 0 ? 'var(--baseline)' : 'var(--grid)', 'stroke-width': 1 }));
-    svg.append(s('text', { x: m.l - 6, y: yy + 3.5, 'text-anchor': 'end' }, fmtAxisMinutes(sc.step * i)));
-  }
-  let d = '', pen = false;
-  days.forEach((day, i) => {
-    if (day.run_p50_s === null) { pen = false; return; }
-    d += (pen ? 'L' : 'M') + x(i).toFixed(1) + ',' + y(day.run_p50_s).toFixed(1);
-    pen = true;
-    if (i % every === (days.length - 1) % every) svg.append(s('text', { x: x(i), y: H - 6, 'text-anchor': 'middle' }, dayLabel(day.date)));
-  });
-  svg.append(s('path', { d, fill: 'none', stroke: 'var(--series-1)', 'stroke-width': 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }));
-  let last = -1;
-  days.forEach((day, i) => { if (day.run_p50_s !== null) last = i; });
-  if (last >= 0) {
-    svg.append(s('circle', { cx: x(last), cy: y(vals[last]), r: 4, fill: 'var(--series-1)', stroke: 'var(--surface)', 'stroke-width': 2 }));
-    svg.append(s('text', { class: 'end-label', x: x(last) + 8, y: y(vals[last]) + 4 }, fmtDur(vals[last], true)));
-  }
-  const cross = s('line', { y1: m.t, y2: m.t + ih, stroke: 'var(--baseline)', 'stroke-width': 1, visibility: 'hidden' });
-  const dot = s('circle', { r: 4, fill: 'var(--series-1)', stroke: 'var(--surface)', 'stroke-width': 2, visibility: 'hidden' });
-  svg.append(cross, dot);
-  const step = iw / Math.max(1, days.length - 1);
-  const hits = days.map((day, i) => {
-    const when = dayLabel(day.date) + (day.date === today ? ' (today so far)' : '');
-    return hitRect('runtime', i, { x: x(i) - step / 2, y: m.t, width: step, height: ih },
-      day.run_p50_s === null ? when + ': no completed runs'
-        : when + ': median run ' + fmtDur(day.run_p50_s) + ', ' + fmtNum(day.runs) + (day.runs === 1 ? ' run' : ' runs') + ' completed');
-  });
-  hits.forEach(hit => svg.append(hit));
-  wireBars(svg, 'runtime', hits, i => {
-    const day = days[i];
-    return {
-      title: dayLabel(day.date) + (day.date === today ? ' (today so far)' : ''),
-      rows: [['Median run', fmtDur(day.run_p50_s)], ['Runs completed', fmtNum(day.runs)]],
-      on: () => {
-        cross.setAttribute('x1', x(i)); cross.setAttribute('x2', x(i)); cross.setAttribute('visibility', 'visible');
-        if (day.run_p50_s !== null) { dot.setAttribute('cx', x(i)); dot.setAttribute('cy', y(day.run_p50_s)); dot.setAttribute('visibility', 'visible'); }
-        else dot.setAttribute('visibility', 'hidden');
+function chartFont(theme) { return { family: theme.family, size: theme.size }; }
+
+function chartXAxis(entry, bars) {
+  return {
+    stacked: bars,
+    grid: { display: false, drawTicks: false },
+    border: { display: false },
+    ticks: {
+      color: () => entry.theme.ink2, font: chartFont(entry.theme), padding: 8, autoSkip: false, maxRotation: 0,
+      // A label on every 7th day, counted back from today (every 14th when the chart is narrow).
+      callback(value, index) {
+        const n = entry.model.days.length;
+        const every = (this.width / Math.max(1, bars ? n : n - 1)) * 7 >= 56 ? 7 : 14;
+        return index % every === (n - 1) % every ? this.getLabelForValue(value) : '';
       },
-      off: () => { cross.setAttribute('visibility', 'hidden'); dot.setAttribute('visibility', 'hidden'); },
-    };
-  });
-  return svg;
+    },
+  };
 }
+
+function chartYAxis(entry, bars, format) {
+  return {
+    stacked: bars, min: 0, max: entry.model.top,
+    border: { display: false },
+    grid: {
+      drawTicks: false,
+      color: ctx => (ctx.tick && ctx.tick.value === 0 ? entry.theme.baseline : entry.theme.grid),
+    },
+    ticks: {
+      color: () => entry.theme.ink2, font: chartFont(entry.theme), padding: 6,
+      stepSize: entry.model.step, callback: value => format(value),
+    },
+  };
+}
+
+// Pointer events (they carry the kind of pointer): a mouse shows the tooltip while hovering, a
+// finger or pen shows it with a tap and keeps it until a tap elsewhere or Escape. The mouse events
+// a browser makes up after a tap (a mouseout among them) are not listened to.
+const CHART_EVENTS = ['pointermove', 'pointerleave', 'pointerdown'];
+const touchTapsOnly = {
+  id: 'touchTapsOnly',
+  beforeEvent(chart, args) {
+    const e = args.event.native;
+    if (e && e.pointerType && e.pointerType !== 'mouse' && e.type !== 'pointerdown') return false;
+  },
+};
+
+function chartOptions(entry, bars, padding, format) {
+  return {
+    responsive: true, maintainAspectRatio: false, animation: false, events: CHART_EVENTS,
+    interaction: { mode: 'index', intersect: false },
+    layout: { padding },
+    scales: { x: chartXAxis(entry, bars), y: chartYAxis(entry, bars, format) },
+    plugins: { legend: { display: false },
+      tooltip: { enabled: false, events: CHART_EVENTS, external: context => chartTooltip(entry, context) } },
+  };
+}
+
+// Published per day: Built under Linked. Only the top segment of a stack has rounded corners, a
+// 2px band of the surface colour separates the two segments, and today's bar is drawn lighter
+// (its dashed outline is drawn by the plugin below).
+function publishedConfig(entry) {
+  const day = ctx => entry.model.days[ctx.dataIndex];
+  const fill = ctx => {
+    const d = day(ctx), color = ctx.datasetIndex === 0 ? entry.theme.s1 : entry.theme.s2;
+    return d && d.date === entry.model.today ? withAlpha(color, 0.3) : color;
+  };
+  const radius = ctx => {
+    const d = day(ctx);
+    const top = d && (ctx.datasetIndex === 1 ? d.relinked > 0 : d.built > 0 && d.relinked === 0);
+    return top ? { topLeft: 4, topRight: 4, bottomLeft: 0, bottomRight: 0 } : 0;
+  };
+  const width = ctx => {
+    const d = day(ctx);
+    return d && ctx.datasetIndex === 1 && d.built > 0 && d.relinked > 0 ? { bottom: 2 } : 0;
+  };
+  const border = () => entry.theme.surface;
+  const style = {
+    stack: 'published', borderSkipped: false, maxBarThickness: 24, categoryPercentage: 0.9, barPercentage: 0.85,
+    backgroundColor: fill, hoverBackgroundColor: fill, borderColor: border, hoverBorderColor: border,
+    borderWidth: width, hoverBorderWidth: width, borderRadius: radius, hoverBorderRadius: radius,
+  };
+  return {
+    type: 'bar',
+    data: { labels: entry.model.labels, datasets: [
+      Object.assign({ label: 'Built', data: entry.model.series[0] }, style),
+      Object.assign({ label: 'Linked', data: entry.model.series[1] }, style)] },
+    options: chartOptions(entry, true, { top: 4 }, fmtNum),
+    plugins: [touchTapsOnly, {
+      id: 'publishedMarks',
+      // The column under the tooltip is washed.
+      beforeDatasetsDraw(chart) {
+        if (entry.active === null) return;
+        const a = chart.chartArea, band = a.width / entry.model.days.length;
+        const x = chart.scales.x.getPixelForValue(entry.active);
+        chart.ctx.save();
+        chart.ctx.fillStyle = entry.theme.wash;
+        chart.ctx.fillRect(x - band / 2, a.top, band, a.height);
+        chart.ctx.restore();
+      },
+      // Today is not over: its segments get a dashed outline.
+      afterDatasetsDraw(chart) {
+        const m = entry.model, i = m.days.findIndex(d => d.date === m.today);
+        if (i < 0) return;
+        const d = m.days[i], ctx = chart.ctx;
+        ctx.save();
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([3, 2]);
+        [0, 1].forEach(k => {
+          if (!m.series[k][i]) return;
+          const p = chart.getDatasetMeta(k).data[i].getProps(['x', 'y', 'base', 'width'], true);
+          const x0 = p.x - p.width / 2, x1 = p.x + p.width / 2;
+          const bottom = k === 1 && d.built > 0 ? p.base - 2 : p.base;
+          const rounded = k === 1 || d.relinked === 0;
+          if (bottom <= p.y) return;   // too short to outline (a segment under 2px next to its gap)
+          const r = Math.min(4, p.width / 2, bottom - p.y);
+          ctx.strokeStyle = k === 0 ? entry.theme.s1 : entry.theme.s2;
+          ctx.beginPath();
+          ctx.moveTo(x0, bottom);
+          if (rounded) {
+            ctx.lineTo(x0, p.y + r); ctx.arcTo(x0, p.y, x0 + r, p.y, r);
+            ctx.lineTo(x1 - r, p.y); ctx.arcTo(x1, p.y, x1, p.y + r, r);
+          } else { ctx.lineTo(x0, p.y); ctx.lineTo(x1, p.y); }
+          ctx.lineTo(x1, bottom);
+          ctx.closePath();
+          ctx.stroke();
+        });
+        ctx.restore();
+      },
+    }],
+  };
+}
+
+// Median run time per day: one line with gaps, a dot and the value at its last point, and a
+// crosshair under the tooltip.
+function runtimeConfig(entry) {
+  const color = () => entry.theme.s1, rim = () => entry.theme.surface;
+  const dot = ctx => (ctx.dataIndex === entry.model.last ? 4 : 0);
+  return {
+    type: 'line',
+    data: { labels: entry.model.labels, datasets: [
+      { label: 'Median run', data: entry.model.series[0], spanGaps: false, tension: 0, borderWidth: 2,
+        borderJoinStyle: 'round', borderCapStyle: 'round', borderColor: color, backgroundColor: color,
+        pointRadius: dot, pointHoverRadius: 4, pointBackgroundColor: color, pointHoverBackgroundColor: color,
+        pointBorderColor: rim, pointHoverBorderColor: rim, pointBorderWidth: 2, pointHoverBorderWidth: 2 },
+      { label: 'Days', data: entry.model.series[1], showLine: false, borderWidth: 0, pointRadius: 0, pointHoverRadius: 0,
+        pointHitRadius: 0 }] },
+    options: chartOptions(entry, false, { top: 4, right: 48 }, value => fmtAxisMinutes(value / 60)),
+    plugins: [touchTapsOnly, {
+      id: 'runtimeMarks',
+      beforeDatasetsDraw(chart) {
+        if (entry.active === null) return;
+        const a = chart.chartArea, x = chart.scales.x.getPixelForValue(entry.active), ctx = chart.ctx;
+        ctx.save();
+        ctx.strokeStyle = entry.theme.baseline;
+        ctx.lineWidth = 1;
+        ctx.beginPath(); ctx.moveTo(x, a.top); ctx.lineTo(x, a.bottom); ctx.stroke();
+        ctx.restore();
+      },
+      afterDatasetsDraw(chart) {
+        const m = entry.model;
+        if (m.last < 0) return;
+        const p = chart.getDatasetMeta(0).data[m.last].getProps(['x', 'y'], true), ctx = chart.ctx;
+        ctx.save();
+        ctx.font = '600 ' + entry.theme.size + 'px ' + entry.theme.family;
+        ctx.fillStyle = entry.theme.ink;
+        ctx.fillText(fmtDur(m.series[0][m.last], true), p.x + 8, p.y + 4);
+        ctx.restore();
+      },
+    }],
+  };
+}
+
+// The tooltip is the page's own #tip, fed by Chart.js's hover search (index mode: the whole day
+// under the pointer, no need to hit a bar or a point). Anchored to the top of the day's mark.
+function chartTooltip(entry, context) {
+  const points = context.tooltip.opacity === 0 ? [] : context.tooltip.dataPoints || [];
+  if (!points.length || !entry.model.days[points[0].dataIndex]) {
+    entry.active = null;
+    releaseTip(entry.clear);
+    return;
+  }
+  presentTip(entry, points[0].dataIndex);
+}
+
+function presentTip(entry, i) {
+  const m = entry.model, d = m.days[i], chart = entry.chart;
+  entry.active = i;
+  const rect = chart.canvas.getBoundingClientRect(), a = chart.chartArea;
+  const x = rect.left + chart.scales.x.getPixelForValue(i);
+  let y, rows;
+  if (m.key === 'published') {
+    y = rect.top + chart.scales.y.getPixelForValue(d.built + d.relinked);
+    rows = [['Built', fmtNum(d.built), 'var(--series-1)'], ['Linked', fmtNum(d.relinked), 'var(--series-2)'],
+      ['Total', fmtNum(d.built + d.relinked)]];
+  } else {
+    y = rect.top + (d.run_p50_s === null ? (a.top + a.bottom) / 2 : chart.scales.y.getPixelForValue(d.run_p50_s));
+    rows = [['Median run', fmtDur(d.run_p50_s)], ['Runs completed', fmtNum(d.runs)]];
+  }
+  showTip({ x, y }, dayLabel(d.date) + (d.date === m.today ? ' (today so far)' : ''), rows, entry.clear);
+}
+
+// Put the latest data into a chart that exists (same instance, no animation).
+function syncChart(entry) {
+  const m = entry.model, chart = entry.chart;
+  chart.data.labels = m.labels;
+  chart.data.datasets.forEach((set, k) => { set.data = m.series[k]; });
+  chart.options.scales.y.max = m.top;
+  chart.options.scales.y.ticks.stepSize = m.step;
+  entry.canvas.setAttribute('aria-label', m.label);
+  chart.update('none');
+  if (entry.active === null) return;
+  if (entry.active < m.days.length && tipClear === entry.clear) presentTip(entry, entry.active);
+  else entry.clear();
+}
+
+function createChart(slot) {
+  const m = slot._model;
+  const canvas = h('canvas', { role: 'img', 'aria-label': m.label });
+  const box = h('div', { class: 'chart-box' }, canvas);
+  slot.append(box);
+  const entry = { key: m.key, box, canvas, model: m, theme: chartTheme(), active: null, chart: null, clear: null };
+  // Clears the highlight when the tooltip is closed from outside (Escape, a tap elsewhere).
+  entry.clear = () => {
+    entry.active = null;
+    if (!entry.chart) return;
+    entry.chart.tooltip.setActiveElements([], { x: 0, y: 0 });
+    entry.chart.setActiveElements([]);
+    entry.chart.update('none');
+  };
+  try {
+    entry.chart = new Chart(canvas, m.key === 'published' ? publishedConfig(entry) : runtimeConfig(entry));
+  } catch (err) {
+    box.remove();
+    throw err;
+  }
+  charts.set(m.key, entry);
+}
+
+// Make a slot show its chart: create it, or take over the existing one (the section around it was
+// rebuilt) and give it the new data. A slot with no width (inside a closed card) waits.
+function mountChart(slot) {
+  const m = slot._model, entry = charts.get(m.key);
+  try {
+    if (entry) {
+      if (entry.box.parentNode !== slot) slot.append(entry.box);
+      if (entry.model !== m) { entry.model = m; syncChart(entry); }
+    } else if (slot.isConnected && slot.clientWidth > 0) createChart(slot);
+  } catch (err) {
+    console.error(err);
+    slot.dataset.state = 'failed';
+    slot.querySelector('.chart-fallback').hidden = false;
+  }
+}
+
+function updateSlot(slot) {
+  slot.dataset.state = chartsState;
+  slot.querySelector('.chart-fallback').hidden = chartsState !== 'failed';
+  if (chartsState === 'ready') mountChart(slot);
+}
+
+function drawCharts() {
+  document.querySelectorAll('.chart-slot').forEach(updateSlot);
+}
+
+// Charts whose section is gone (the data has no days to show) are released.
+function dropOrphanCharts() {
+  for (const [key, entry] of charts) {
+    if (entry.box.isConnected) continue;
+    releaseTip(entry.clear);
+    entry.chart.destroy();
+    charts.delete(key);
+  }
+}
+
+function refreshChartTheme() {
+  charts.forEach(entry => { entry.theme = chartTheme(); entry.chart.update('none'); });
+}
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', refreshChartTheme);
+
+// Without the library every table opens, once; after that the reader decides.
+function openChartTables() {
+  document.querySelectorAll('details.table-view[data-key]').forEach(d => {
+    if (tableDefaulted.has(d.dataset.key)) return;
+    tableDefaulted.add(d.dataset.key);
+    d.open = true;
+  });
+}
+
+function setChartsState(next) {
+  if (next === chartsState) return;
+  chartsState = next;
+  if (next === 'failed') openChartTables();
+  drawCharts();
+}
+
+// The script tag sits after this script, so these listeners are in place before it can load or
+// fail. Load and error events do not bubble, hence the capture phase.
+document.addEventListener('load', e => {
+  if (e.target && e.target.id === 'chartjs') setChartsState(typeof Chart === 'function' ? 'ready' : 'failed');
+}, true);
+document.addEventListener('error', e => {
+  if (e.target && e.target.id === 'chartjs') setChartsState('failed');
+}, true);
+setTimeout(() => { if (chartsState === 'loading') setChartsState('failed'); }, CHART_WAIT_MS);
 
 function tableView(days, key, today) {
-  return h('details', { class: 'table-view', 'data-key': 'table-' + key, open: openKeys.has('table-' + key) ? '' : null },
+  const open = openKeys.has('table-' + key) || (chartsState === 'failed' && !tableDefaulted.has('table-' + key));
+  return h('details', { class: 'table-view', 'data-key': 'table-' + key, open: open ? '' : null },
     h('summary', { 'data-key': 'summary-' + key, text: 'Show as table' }),
     h('div', { class: 'table-scroll', 'data-label': key === 'published' ? 'Images published per day, table' : 'Median run duration per day, table',
         'data-key': 'scroll-' + key }, h('table', null,
@@ -1999,11 +2206,11 @@ function chartCards(days, today) {
           h('span', null, h('i', { style: 'background:var(--series-1)' }), 'Built'),
           h('span', null, h('i', { style: 'background:var(--series-2)' }), 'Linked')),
         h('p', { class: 'chart-note', text: LINKED_NOTE + ' The dashed bar is today so far.' })),
-      chartSlot(publishedChart, days, today), tableView(days, 'published', today)),
+      chartSlot('published', days, today), tableView(days, 'published', today)),
     histCard('runtime', 'span-6 chart', 'Median run duration per day', 'last 30 days, UTC',
       h('div', { class: 'chart-intro' },
         h('p', { class: 'chart-note', text: 'The middle run time of the runs that finished each day. A day without a finished run has no point.' })),
-      chartSlot(runTimeChart, days, today), tableView(days, 'runtime', today)));
+      chartSlot('runtime', days, today), tableView(days, 'runtime', today)));
 }
 
 function buildRows(sync) {
@@ -2048,26 +2255,28 @@ function render() {
   const repo = snap.repository || '';
   const rows = buildRows(sync);
   rows.forEach(node => { node._fp = fingerprint(node); });
-  // Dry-run the charts while detached (this also proves the data can be drawn).
-  rows.forEach(node => node.querySelectorAll('.chart-slot').forEach(el => el._draw()));
+  // The chart models are built together with the rows (chartSlot), so data that cannot be
+  // drawn has already thrown by here; the charts themselves are drawn after the commit.
   const banners = buildBanners();
 
   // Commit. Nothing above touched the page.
   document.getElementById('repo').textContent = repo;
-  // An orphaned tooltip (its bar is about to be replaced) is hidden; a focused bar gets its back.
-  const onBar = document.activeElement && document.activeElement.closest && document.activeElement.closest('.hit');
-  if (tipVisible() && !onBar) hideTip();
   commitSignal(sig, pill);  // new pill: the dot pulses again
   const kept = commitRows(rows);
   commitBanners(banners);
   document.getElementById('app').setAttribute('aria-busy', 'false');
   document.getElementById('pause').hidden = false;
   document.getElementById('q').disabled = false;
-  // Redraw only new sections at the real width now that they are attached. The same code
-  // already ran above.
-  try { kept.fresh.forEach(node => node.querySelectorAll('.chart-slot').forEach(el => el._draw())); } catch (e) { console.error(e); }
+  // New sections get their charts now that they are attached and have a width: a chart that
+  // already exists moves into its new slot and takes the new data (same instance, so an open
+  // tooltip stays), and the tables open when the charts could not be loaded.
+  try {
+    kept.fresh.forEach(node => node.querySelectorAll('.chart-slot').forEach(updateSlot));
+    dropOrphanCharts();
+  } catch (e) { console.error(e); }
+  if (chartsState === 'failed') openChartTables();
   markScrollables();
-  restoreFocus(kept.focusKey, kept.tipWas);
+  restoreFocus(kept.focusKey);
   renderHelpLinks();
   applyFilter();
   renderSearch();
@@ -2079,7 +2288,6 @@ function commitRows(rows) {
   const app = document.getElementById('app');
   const active = document.activeElement;
   const focusKey = active && active !== document.body && app.contains(active) ? active.dataset.key || null : null;
-  const tipWas = tipVisible();
   const old = [...app.children];
   const sameShape = old.length === rows.length && old.every((o, i) => o.dataset.row === rows[i].dataset.row);
   const fresh = [];
@@ -2091,31 +2299,24 @@ function commitRows(rows) {
       if (old[i]._fp !== node._fp) { old[i].replaceWith(node); fresh.push(node); }
     });
   }
-  return { fresh, focusKey, tipWas };
+  return { fresh, focusKey };
 }
 
-function restoreFocus(key, tipWas) {
+function restoreFocus(key) {
   if (!key) return;
   const cur = document.activeElement;
   if (cur && cur.isConnected && cur.dataset && cur.dataset.key === key) return;
   const el = document.querySelector('[data-key="' + CSS.escape(key) + '"]');
   if (!el) return;
-  restoringFocus = true;
-  try { el.focus({ preventScroll: true }); } finally { restoringFocus = false; }
-  if (tipWas && el._present) el._present();
+  el.focus({ preventScroll: true });
 }
 
-function chartSlot(draw, days, today) {
-  const el = h('div', { class: 'chart-slot', 'data-sig': today + '|' + days.map(d => [d.date, d.built, d.relinked, d.runs, d.run_p50_s].join(',')).join(';') });
-  el._draw = () => el.replaceChildren(draw(days, Math.max(240, Math.floor(el.clientWidth)), today));
+function chartSlot(key, days, today) {
+  const el = h('div', { class: 'chart-slot', 'data-chart': key,
+      'data-sig': today + '|' + days.map(d => [d.date, d.built, d.relinked, d.runs, d.run_p50_s].join(',')).join(';') },
+    h('p', { class: 'chart-fallback', text: CHART_FALLBACK_NOTE, hidden: chartsState === 'failed' ? null : '' }));
+  el._model = chartModel(key, days, today);
   return el;
-}
-
-function drawCharts() {
-  const a = document.activeElement;
-  const key = a && a.dataset ? a.dataset.key : null;
-  document.querySelectorAll('.chart-slot').forEach(el => el._draw());
-  restoreFocus(key, false);
 }
 
 // A scrollable table wrapper that really overflows must be reachable by keyboard and named.
@@ -2731,6 +2932,7 @@ function applyTheme(t) {
   else document.documentElement.setAttribute('data-theme', t);
   themeBtn.textContent = 'Theme: ' + t;
   shownFavicon = null;   // the tab icon's colours come from the theme
+  refreshChartTheme();
   if (shownSignalKey !== null) refreshSignal();
 }
 let theme = localStorage.getItem('theme') || 'auto';
@@ -2747,5 +2949,8 @@ renderSkeleton();
 poll(true);
 setInterval(tick, 1000);
 </script>
+<!-- The charts: Chart.js 4.6.3 (MIT), pinned and protected by Subresource Integrity. Async, and after the
+     page script, so it never delays the first render. Nothing is drawn from it until it has loaded. -->
+<script id="chartjs" src="https://cdn.jsdelivr.net/npm/chart.js@4.6.3/dist/chart.umd.min.js" integrity="sha384-15+MaZPOQzB6LgzespevqKOM2SRE6r5627BhWsFOtm0OQQS0adbw35Gsmt3mxPVE" crossorigin="anonymous" referrerpolicy="no-referrer" async></script>
 </body>
 </html>

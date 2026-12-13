@@ -9,6 +9,14 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PAGE = os.path.join(ROOT, 'status', 'index.html')
 
+# The charts library: one pinned version from jsDelivr, protected by Subresource Integrity. The
+# hash is the sha384 of dist/chart.umd.min.js in the chart.js npm package of that version:
+#   openssl dgst -sha384 -binary chart.umd.min.js | openssl base64 -A
+# To upgrade, change the version in the URL, recompute the hash, and update both constants. The
+# CI workflow (status-tests.yml) downloads the package and fails if the page's hash is wrong.
+CHART_URL = 'https://cdn.jsdelivr.net/npm/chart.js@4.6.3/dist/chart.umd.min.js'
+CHART_INTEGRITY = 'sha384-15+MaZPOQzB6LgzespevqKOM2SRE6r5627BhWsFOtm0OQQS0adbw35Gsmt3mxPVE'
+
 
 def read_page():
     with open(PAGE, encoding='utf-8') as fp:
@@ -192,26 +200,38 @@ class DashboardAccessibilityTest(unittest.TestCase):
         stale = build[build.index('Status data is stale'):]
         self.assertNotIn('fmtAgo', stale)
 
-    def test_chart_bars_are_one_tab_stop_with_names(self):
-        wire = function_body(self.script, 'function wireBars(svg, key, hits, describe)')
-        for text in ("'ArrowLeft'", "'ArrowRight'", "'Home'", "'End'", "setAttribute('tabindex', i === active ? '0' : '-1')"):
-            self.assertIn(text, wire)
-        rect = function_body(self.script, 'function hitRect(key, i, attrs, label)')
-        self.assertIn("role: 'img'", rect)
-        self.assertIn("'aria-label': label", rect)
-        self.assertNotIn('tabindex: 0', self.script)
-        self.assertIn("role: 'group', 'aria-label': 'Images published per day", self.script)
-        self.assertIn("role: 'group', 'aria-label': 'Median run duration per day", self.script)
-        self.assertNotIn("role: 'img', 'aria-label': 'Images published", self.script)
-        self.assertIn("' built, ' + fmtNum(d.relinked) + ' linked'", self.script)
+    def test_charts_are_named_images_and_the_table_is_the_keyboard_path(self):
+        create = function_body(self.script, 'function createChart(slot)')
+        self.assertIn("h('canvas', { role: 'img', 'aria-label': m.label })", create)
+        # The label is refreshed with the data.
+        self.assertIn("entry.canvas.setAttribute('aria-label', m.label)", function_body(self.script, 'function syncChart(entry)'))
+        model = function_body(self.script, 'function chartModel(key, days, today)')
+        self.assertIn("'Images published per day, last 30 days: '", model)
+        self.assertIn("' built and '", model)
+        self.assertIn("' linked in total, most on '", model)
+        self.assertIn("'Median run time per day, last 30 days: '", model)
+        self.assertIn("'latest '", model)
+        self.assertIn("', range '", model)
+        # Canvas charts cannot be walked with the keyboard: that code is gone, and the tables stay.
+        for gone in ('wireBars', 'hitRect', 'chartActive', 'restoringFocus', "'ArrowLeft'", "'ArrowRight'", 'roundedTop',
+                     'createElementNS', 'publishedChart', 'runTimeChart'):
+            self.assertNotIn(gone, self.script)
+        self.assertNotIn('<svg', self.html.split('<script>')[0].split('</style>')[1])
+        table = function_body(self.script, 'function tableView(days, key, today)')
+        self.assertIn("h('summary', { 'data-key': 'summary-' + key, text: 'Show as table' })", table)
+        self.assertIn("'Images published per day, table'", table)
 
     def test_escape_closes_tooltip_and_pointer_events_are_used(self):
         self.assertRegex(self.script, r"e\.key === 'Escape' && tipVisible\(\)\) hideTip\(\)")
-        wire = function_body(self.script, 'function wireBars(svg, key, hits, describe)')
-        for ev in ('pointermove', 'pointerleave', 'pointerdown'):
-            self.assertIn("'" + ev + "'", wire)
-        for old in ('mousemove', 'mouseleave'):
+        self.assertIn("const CHART_EVENTS = ['pointermove', 'pointerleave', 'pointerdown'];", self.script)
+        self.assertIn('events: CHART_EVENTS', self.script)
+        # A finger only taps; the mouse events a browser makes up after a tap are ignored.
+        self.assertIn("e.pointerType !== 'mouse' && e.type !== 'pointerdown'", self.script)
+        for old in ('mousemove', 'mouseleave', "'mouseout'", "'touchstart'"):
             self.assertNotIn(old, self.script)
+        # A tap anywhere that is not a chart, and a scroll, close the tooltip.
+        self.assertIn("e.target.closest('.chart-box')", self.script)
+        self.assertRegex(self.script, r"addEventListener\('scroll', \(\) => \{ if \(tipVisible\(\)\) hideTip\(\); \}")
 
     def test_pulse_runs_a_few_times_only(self):
         self.assertRegex(self.css, r'\.dot\.pulse \{ animation: pulse 2s ease-out 3; \}')
@@ -323,8 +343,9 @@ class DashboardDesignTest(unittest.TestCase):
 
     def test_partial_day_is_marked(self):
         self.assertIn('(today so far)', self.script)
-        self.assertGreaterEqual(self.script.count('(today so far)'), 4)
-        self.assertIn("'stroke-dasharray': '3 2'", self.script)
+        self.assertGreaterEqual(self.script.count('(today so far)'), 2)
+        self.assertIn('ctx.setLineDash([3, 2])', self.script)
+        self.assertIn('withAlpha(color, 0.3)', self.script)
 
 
 class DashboardRefreshTest(unittest.TestCase):
@@ -340,12 +361,13 @@ class DashboardRefreshTest(unittest.TestCase):
     def test_reader_state_survives_a_refresh(self):
         render = function_body(self.script, 'function render()')
         self.assertIn("details[data-key][open]", render)
-        self.assertIn('restoreFocus(kept.focusKey, kept.tipWas)', render)
-        self.assertIn("open: openKeys.has('table-' + key)", self.script)
-        # Only sections that were replaced redraw their charts, so a kept chart keeps its focus.
+        self.assertIn('restoreFocus(kept.focusKey)', render)
+        self.assertIn("openKeys.has('table-' + key)", self.script)
+        # Only sections that were replaced get their charts attached; a chart that exists moves into
+        # its new slot and takes the new data (same instance), so an open tooltip stays.
         self.assertIn('kept.fresh.forEach', render)
+        self.assertNotIn('hideTip', render)
         # A rebuilt focus target must be found again by a stable key.
-        self.assertIn("'data-key': 'bar-' + key + '-' + i", self.script)
         self.assertIn("'data-key': 'seg-' + wn", self.script)
 
     def test_pill_is_rebuilt_on_every_render_to_pulse_again(self):
@@ -397,7 +419,7 @@ class DashboardPass3Test(unittest.TestCase):
             self.assertEqual(self.html.count("'" + url + "'"), 1, url)
         urls = set(re.findall(r'https?://[^\s\'"<>)]+', self.html))
         allowed_prefixes = ('https://portal.osg-htc.org/', 'https://github.com/opensciencegrid/cvmfs-singularity-sync',
-                            'http://www.w3.org/2000/svg')
+                            'http://www.w3.org/2000/svg', CHART_URL)
         for url in urls:
             self.assertTrue(url.startswith(allowed_prefixes), url)
 
@@ -446,6 +468,171 @@ class DashboardPass3Test(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         got = __import__('json').loads(res.stdout)
         self.assertEqual(got, cases)
+
+
+class DashboardChartsTest(unittest.TestCase):
+    """Chart.js from a CDN with Subresource Integrity, the fallback, and how the charts are drawn."""
+
+    def setUp(self):
+        self.html = read_page()
+        self.script = script_of(self.html)
+        self.css = css_of(self.html)
+
+    def test_library_tag_is_pinned_with_integrity(self):
+        tags = re.findall(r'<script\b[^>]*\ssrc=[^>]*>', self.html)
+        self.assertEqual(len(tags), 1, tags)
+        tag = tags[0]
+        self.assertEqual(re.findall(r'\ssrc="([^"]*)"', tag), [CHART_URL])
+        self.assertEqual(re.findall(r'\sintegrity="([^"]*)"', tag), [CHART_INTEGRITY])
+        self.assertIn(' crossorigin="anonymous"', tag)
+        self.assertIn(' referrerpolicy="no-referrer"', tag)
+        self.assertIn(' id="chartjs"', tag)
+        # Async, and after the page script, so it never delays the first render and the page
+        # script's load and error listeners exist before it can finish.
+        self.assertRegex(tag, r'\sasync[\s>]')
+        self.assertNotIn(' defer', tag)
+        self.assertGreater(self.html.index(tag), self.html.index('</script>'))
+        self.assertRegex(CHART_INTEGRITY, r'^sha384-[A-Za-z0-9+/]{64}$')
+
+    def test_nothing_else_is_loaded_from_elsewhere(self):
+        self.assertEqual(len(re.findall(r'<script\b', self.html)), 2)
+        self.assertNotRegex(self.html, r'<link\b[^>]*rel="(stylesheet|preload|modulepreload|prefetch)"')
+        self.assertEqual([m for m in re.findall(r'<link\b[^>]*>', self.html) if 'rel="icon"' not in m], [])
+        self.assertIn('href="data:image/svg+xml', re.findall(r'<link\b[^>]*>', self.html)[0])
+        self.assertNotIn('@import', self.css)
+        self.assertNotRegex(self.css, r'url\(\s*[\'"]?(https?:)?//')
+        for banned in ('importScripts', 'import(', '<iframe', '<img', 'XMLHttpRequest', 'WebSocket', 'sendBeacon'):
+            self.assertNotIn(banned, self.html)
+        # The page's one fetch goes to the data URL or the entries file it names.
+        self.assertEqual(len(re.findall(r'\bfetch\(', self.script)), 1)
+
+    def test_page_works_without_the_library(self):
+        self.assertIn("let chartsState = typeof Chart === 'function' ? 'ready' : 'loading';", self.script)
+        self.assertIn("'Charts could not be loaded; the table below has the same numbers.'", self.script)
+        self.assertIn('const CHART_WAIT_MS = 10000;', self.script)
+        self.assertIn("setTimeout(() => { if (chartsState === 'loading') setChartsState('failed'); }, CHART_WAIT_MS)", self.script)
+        # Load and error of the tag are heard in the capture phase (they do not bubble).
+        self.assertRegex(self.script, r"addEventListener\('load', e => \{\s*if \(e\.target && e\.target\.id === 'chartjs'\)")
+        self.assertRegex(self.script, r"addEventListener\('error', e => \{\s*if \(e\.target && e\.target\.id === 'chartjs'\) setChartsState\('failed'\)")
+        # A late script draws the charts and the note goes away; a failed one opens the tables, once.
+        set_state = function_body(self.script, 'function setChartsState(next)')
+        self.assertIn("if (next === 'failed') openChartTables();", set_state)
+        self.assertIn('drawCharts();', set_state)
+        self.assertIn("slot.querySelector('.chart-fallback').hidden = chartsState !== 'failed'", function_body(self.script, 'function updateSlot(slot)'))
+        table = function_body(self.script, 'function tableView(days, key, today)')
+        self.assertIn("chartsState === 'failed' && !tableDefaulted.has('table-' + key)", table)
+        self.assertIn('tableDefaulted.add(d.dataset.key)', function_body(self.script, 'function openChartTables()'))
+        # The data render never waits for the library or needs it.
+        self.assertNotIn('await', function_body(self.script, 'function render()'))
+        self.assertIn("document.getElementById('app').setAttribute('aria-busy', 'false')", function_body(self.script, 'function render()'))
+
+    def test_charts_are_drawn_after_the_commit_on_attached_slots_with_a_width(self):
+        render = function_body(self.script, 'function render()')
+        commit = render.index("getElementById('repo').textContent")
+        self.assertNotIn('updateSlot', render[:commit])
+        self.assertIn('querySelectorAll(\'.chart-slot\').forEach(updateSlot)', render[commit:])
+        mount = function_body(self.script, 'function mountChart(slot)')
+        self.assertIn('slot.isConnected && slot.clientWidth > 0', mount)
+        self.assertEqual(self.script.count('new Chart('), 1)
+        # The model is built with the section, so bad data fails the render before the commit.
+        self.assertIn('el._model = chartModel(key, days, today);', function_body(self.script, 'function chartSlot(key, days, today)'))
+        self.assertIn("document.addEventListener('toggle'", self.script)
+
+    def test_refresh_updates_the_same_chart_in_place(self):
+        mount = function_body(self.script, 'function mountChart(slot)')
+        self.assertIn('slot.append(entry.box)', mount)
+        self.assertIn('syncChart(entry)', mount)
+        sync = function_body(self.script, 'function syncChart(entry)')
+        self.assertIn("chart.update('none')", sync)
+        self.assertNotIn('destroy', sync)
+        self.assertEqual(self.script.count('.destroy()'), 1)
+        self.assertIn('.destroy()', function_body(self.script, 'function dropOrphanCharts()'))
+        self.assertNotIn('Chart.getChart', self.script)
+
+    def test_animation_is_off(self):
+        self.assertIn('animation: false', function_body(self.script, 'function chartOptions(entry, bars, padding, format)'))
+        self.assertEqual(len(re.findall(r'\banimation\s*:', self.script)), 1)
+        self.assertNotIn('transitions', self.script)
+        self.assertNotIn("update('active')", self.script)
+        self.assertNotIn('.update()', self.script)
+
+    def test_colours_font_and_theme_come_from_the_page(self):
+        theme = function_body(self.script, 'function chartTheme()')
+        for token in ('--series-1', '--series-2', '--grid', '--baseline', '--ink', '--ink-2', '--surface', '--sans', '--fs-1'):
+            self.assertIn("'" + token + "'", theme)
+        self.assertIn('getComputedStyle(document.documentElement)', theme)
+        # No colour or font size literals in the chart code.
+        charts = self.script[self.script.index('function chartTheme()'):self.script.index('function dropOrphanCharts()')]
+        charts = charts.replace(function_body_text(charts, 'function withAlpha(color, alpha)'), '')
+        self.assertNotRegex(charts, r"#[0-9a-fA-F]{3,6}\b")
+        self.assertNotRegex(charts, r"\b(?:rgb|hsl)a?\(")
+        self.assertNotRegex(charts, r"(?:size|fontSize)\s*:\s*\d")
+        # Text uses the text inks, never a series colour.
+        for use in ('color: () => entry.theme.ink2', 'ctx.fillStyle = entry.theme.ink;'):
+            self.assertIn(use, charts)
+        self.assertNotRegex(charts, r"fillStyle = entry\.theme\.s[12]")
+        # Theme button and the OS setting both redraw the colours without a reload.
+        self.assertIn('refreshChartTheme();', function_body(self.script, 'function applyTheme(t)'))
+        self.assertIn("matchMedia('(prefers-color-scheme: dark)').addEventListener('change', refreshChartTheme)", self.script)
+
+    def test_chart_content_and_look(self):
+        pub = function_body(self.script, 'function publishedConfig(entry)')
+        for text in ("type: 'bar'", "label: 'Built'", "label: 'Linked'", 'maxBarThickness: 24', 'topLeft: 4, topRight: 4',
+                     '{ bottom: 2 }', 'entry.theme.surface', "stack: 'published'", 'withAlpha(color, 0.3)'):
+            self.assertIn(text, pub)
+        run = function_body(self.script, 'function runtimeConfig(entry)')
+        for text in ("type: 'line'", 'spanGaps: false', 'tension: 0', 'borderWidth: 2', 'fmtDur(m.series[0][m.last], true)'):
+            self.assertIn(text, run)
+        opts = function_body(self.script, 'function chartOptions(entry, bars, padding, format)')
+        for text in ("mode: 'index'", 'intersect: false', 'maintainAspectRatio: false', 'legend: { display: false }', 'enabled: false'):
+            self.assertIn(text, opts)
+        self.assertIn("return index % every === (n - 1) % every ? this.getLabelForValue(value) : '';", self.script)
+        self.assertIn('fmtAxisMinutes(value / 60)', run)
+        self.assertIn('fmtNum', pub)
+        # A segment shorter than its gap must not reach arcTo with a negative radius (it throws).
+        self.assertIn('if (bottom <= p.y) return;', pub)
+        tip = function_body(self.script, 'function presentTip(entry, i)')
+        for text in ("'Built', fmtNum(d.built)", "'Linked', fmtNum(d.relinked)", "'Total', fmtNum(d.built + d.relinked)",
+                     "'Median run', fmtDur(d.run_p50_s)", "'Runs completed', fmtNum(d.runs)", "' (today so far)'"):
+            self.assertIn(text, tip)
+        self.assertRegex(self.css, r'\.chart-box \{ position: relative; height: 220px; \}')
+
+    def test_chart_model_labels_and_scales(self):
+        node = shutil.which('node')
+        if not node:
+            self.skipTest('node is not installed')
+        s = self.script
+        code = '\n'.join([
+            "const NONE = 'n/a'; const nf = new Intl.NumberFormat('en-US');",
+            s[s.index('const fmtNum ='):s.index('\n', s.index('const fmtNum ='))],
+            function_body_text(s, 'function fmtDur(sec, short)'),
+            function_body_text(s, 'function dayLabel(date)'),
+            function_body_text(s, 'function niceScale(max, steps)'),
+            s[s.index('const COUNT_STEPS'):s.index('\n', s.index('const COUNT_STEPS'))],
+            s[s.index('const MINUTE_STEPS'):s.index('\n', s.index('const MINUTE_STEPS'))],
+            function_body_text(s, 'function chartModel(key, days, today)'),
+        ])
+        prog = code + """
+        const day = (date, built, relinked, runs, p50) => ({ date, built, relinked, runs, run_p50_s: p50 });
+        const days = [day('2025-03-01', 10, 2, 3, 600), day('2025-03-02', 40, 31, 5, null), day('2025-03-03', 0, 0, 0, null), day('2025-03-04', 3, 1, 2, 3900)];
+        const empty = [day('2025-03-01', 0, 0, 0, null)];
+        const p = chartModel('published', days, '2025-03-04'), r = chartModel('runtime', days, '2025-03-04');
+        const pe = chartModel('published', empty, '2025-03-01'), re = chartModel('runtime', empty, '2025-03-01');
+        console.log(JSON.stringify({ p: [p.label, p.step, p.top, p.series], r: [r.label, r.step, r.top, r.last, r.series[0]],
+          pe: pe.label, re: re.label, none: chartModel('published', [], '2025-03-01').top }));
+        """
+        res = subprocess.run([node, '-e', prog], capture_output=True, text=True, timeout=30)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        got = __import__('json').loads(res.stdout)
+        self.assertEqual(got['p'][0], 'Images published per day, last 30 days: 53 built and 34 linked in total, most on Mar 2 (71)')
+        self.assertEqual(got['p'][1:3], [20, 80])
+        self.assertEqual(got['p'][3], [[10, 40, 0, 3], [2, 31, 0, 1]])
+        self.assertEqual(got['r'][0], 'Median run time per day, last 30 days: latest 1h 05m, range 10m to 1h 05m')
+        self.assertEqual(got['r'][1:4], [1200, 4800, 3])
+        self.assertEqual(got['r'][4], [600, None, None, 3900])
+        self.assertEqual(got['pe'], 'Images published per day, last 30 days: none published')
+        self.assertEqual(got['re'], 'Median run time per day, last 30 days: no completed runs')
+        self.assertEqual(got['none'], 2)
 
 
 if __name__ == '__main__':

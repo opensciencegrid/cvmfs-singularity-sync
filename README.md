@@ -23,5 +23,15 @@ statistics) to a local SQLite database with `--status-db`. Read it on the node w
   `aws s3 rm s3://BUCKET/PREFIX/index.html` (omit `PREFIX/` if you use no prefix).
 - Without Pages, leave the defaults and the exporter uploads the page to the bucket too.
 
+The dashboard's two charts use [Chart.js](https://www.chartjs.org/) 4.6.3 (MIT license), loaded
+by the viewer's browser from `cdn.jsdelivr.net`, pinned to that version and protected by a
+Subresource Integrity hash. Nothing is vendored in this repository and there is no build step. If
+the script cannot be loaded, the page shows each chart's table instead. To upgrade, change the
+version in the script URL in `status/index.html`, recompute the hash with
+`openssl dgst -sha384 -binary chart.umd.min.js | openssl base64 -A` on the `dist/chart.umd.min.js`
+of the npm package, and update the constants in `tests/test_dashboard.py`; CI checks the hash.
+The page is about 148 KB (42 KB gzipped) plus about 75 KB gzipped for Chart.js, which the browser
+caches.
+
 See [docs/status-interface-design.md](docs/status-interface-design.md) for the design and the
 one-time setup steps.

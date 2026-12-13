@@ -17,3 +17,18 @@ jobs:
           python-version: '3.x'
       - run: pip install requests furl sqlitedict boto3 moto
       - run: python -m unittest discover -s tests -v
+      # The dashboard loads Chart.js from jsDelivr with a Subresource Integrity hash and nothing is
+      # committed. This step downloads the same version from the npm registry and fails if the
+      # hash in status/index.html is not the sha384 of dist/chart.umd.min.js in that package.
+      - name: Check the Chart.js integrity hash in the dashboard
+        run: |
+          set -euo pipefail
+          version=$(grep -o 'chart\.js@[0-9][0-9.]*' status/index.html | head -n 1 | cut -d@ -f2)
+          want=$(grep -o 'integrity="sha384-[^"]*"' status/index.html | head -n 1 | cut -d'"' -f2)
+          test -n "$version" && test -n "$want"
+          tmp=$(mktemp -d)
+          (cd "$tmp" && npm pack "chart.js@$version" --silent && tar -xzf "chart.js-$version.tgz")
+          got=sha384-$(openssl dgst -sha384 -binary "$tmp/package/dist/chart.umd.min.js" | openssl base64 -A)
+          echo "page:    $want"
+          echo "package: $got (chart.js@$version)"
+          test "$got" = "$want"
