@@ -20,6 +20,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -337,6 +338,24 @@ class RecorderTest(Base):
         cut = self.snapshot(failing_limit=3)
         self.assertEqual([f['image'].split('/')[-1] for f in cut['failing']], ['img05:1', 'img04:1', 'img03:1'])
         self.assertEqual(cut['failing_total'], 6)
+
+    def test_new_failure_of_new_image_is_not_cut_by_the_limit(self):
+        old = ['org/old%02d:1' % i for i in range(21)]
+        fresh = 'org/brandnew:1'
+        # 21 images succeed once, then keep failing for two runs (so they have a past success).
+        self._fail_run(old, {n: 'unchanged' for n in old})
+        for _ in range(2):
+            self._fail_run(old, {n: 'failed' for n in old})
+        # A newly listed image fails its first check in the latest run.
+        both = old + [fresh]
+        self._fail_run(both, {n: 'failed' for n in both})
+        snap = self.snapshot(failing_limit=20)
+        self.assertEqual(snap['runs'][0]['new_failures'], 1)
+        self.assertEqual(snap['failing_total'], 22)
+        self.assertEqual(len(snap['failing']), 20)
+        self.assertEqual(snap['failing'][0]['image'], HUB + '/' + fresh)
+        self.assertIsNone(snap['failing'][0]['last_success_at'])
+        self.assertEqual(snap['failing'][0]['consecutive_failures'], 1)
 
     def test_idle_next_is_first_entries_of_latest_run(self):
         self.first_run()
@@ -944,9 +963,51 @@ class CliTest(Base):
         self.assertEqual(gzip.decompress(body), local)
         self.assertIn('index.html', objs)
 
+    def test_export_puts_entries_json_before_status_json(self):
+        self.require_s3_libs()
+        real_put = self.cli.s3_put
+        keys = []
+
+        def recording_put(client, bucket, key, *args, **kwargs):
+            keys.append(key)
+            return real_put(client, bucket, key, *args, **kwargs)
+
+        with mock.patch.object(self.cli, 's3_put', side_effect=recording_put):
+            rc, objs, _, _ = self.s3_export()
+        self.assertEqual(rc, 0)
+        self.assertEqual(keys[:2], ['entries.json', 'status.json'])
+        self.assertLess(keys.index('entries.json'), keys.index('status.json'))
+
+    def test_failed_entries_upload_still_uploads_status_json_and_exits_1(self):
+        self.require_s3_libs()
+        real_put = self.cli.s3_put
+        keys = []
+
+        def failing_put(client, bucket, key, *args, **kwargs):
+            keys.append(key)
+            if key == 'entries.json':
+                raise RuntimeError('boom')
+            return real_put(client, bucket, key, *args, **kwargs)
+
+        with mock.patch.object(self.cli, 's3_put', side_effect=failing_put):
+            rc, objs, local, err = self.s3_export()
+        self.assertEqual(rc, 1)
+        self.assertEqual(keys[:2], ['entries.json', 'status.json'])
+        self.assertNotIn('entries.json', objs)
+        self.assertIn('status.json', objs)
+        self.assertIn('index.html', objs)
+        # entries_url stays: the previous entries.json may still be in the bucket.
+        self.assertEqual(json.loads(gzip.decompress(objs['status.json'][1]))['entries_url'], 'entries.json')
+        self.assertIn('entries.json', err)
+        self.assertIn('failed', err)
+
     def test_export_writes_and_uploads_entries_json(self):
         self.require_s3_libs()
-        rc, objs, local, _ = self.s3_export()
+        # A clock that moves 1000 s on every reading: the two files only agree if the exporter
+        # reads the clock once for both.
+        ticks = iter(range(int(time.time()), 10 ** 12, 1000))
+        with mock.patch.object(self.cli.time, 'time', side_effect=lambda: next(ticks)):
+            rc, objs, local, _ = self.s3_export()
         self.assertEqual(rc, 0)
         status = json.loads(local)
         self.assertEqual(status['entries_url'], 'entries.json')

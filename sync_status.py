@@ -739,13 +739,23 @@ def _failing(conn, now, latest_completed_id, current_run_id, limit):
             'last_failed_at': _iso(last['finished_at']),
             'last_error': last['error'],
         })
-    # Newest failures first (most actionable); images that never succeeded come last.
-    # Applied before the limit so that a long tail of old failures cannot push them out.
-    recent = sorted((f for f in failing if f['last_success_at']),
-                    key=lambda f: (f['failing_since'] or '', f['image']), reverse=True)
-    never = sorted((f for f in failing if not f['last_success_at']),
-                   key=lambda f: (f['failing_since'] or '', f['image']), reverse=True)
-    ordered = recent + never
+    # Order: images whose failure is new in the latest completed run first (newest first), whatever
+    # their last_success_at (a newly listed image that fails its first check has none); then recent
+    # failures with a past success, newest first; then images that never succeeded.  Applied before
+    # the limit so that a long tail of old failures cannot push the actionable ones out.
+    new_images = set()
+    if latest_completed_id:
+        run_row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (latest_completed_id,)).fetchone()
+        if run_row is not None:
+            new_images = _new_failure_images(conn, [run_row]).get(latest_completed_id, set())
+
+    def newest_first(items):
+        return sorted(items, key=lambda f: (f['failing_since'] or '', f['image']), reverse=True)
+    fresh = newest_first(f for f in failing if f['image'] in new_images)
+    rest = [f for f in failing if f['image'] not in new_images]
+    recent = newest_first(f for f in rest if f['last_success_at'])
+    never = newest_first(f for f in rest if not f['last_success_at'])
+    ordered = fresh + recent + never
     return ordered[:limit], len(ordered)
 
 
@@ -817,8 +827,8 @@ def _daily(conn, now, days=30):
     return out
 
 
-def _new_failures(conn, run_rows):
-    """{run_id: number of images that failed in the run but not in the previous completed run}.
+def _new_failure_images(conn, run_rows):
+    """{run_id: set of images that failed in the run but not in the previous completed run}.
 
     Only for completed or running real runs that have a previous completed run to compare with.
     """
@@ -837,7 +847,12 @@ def _new_failures(conn, run_rows):
             "SELECT run_id, image FROM image_runs WHERE outcome IN ('failed', 'expand_failed') "
             "AND run_id IN (%s)" % ','.join('?' * len(wanted)), wanted):
         failed[run_id].add(image)
-    return {run_id: len(failed[run_id] - failed[prev]) for run_id, prev in previous.items()}
+    return {run_id: failed[run_id] - failed[prev] for run_id, prev in previous.items()}
+
+
+def _new_failures(conn, run_rows):
+    """{run_id: number of images that failed in the run but not in the previous completed run}."""
+    return {run_id: len(images) for run_id, images in _new_failure_images(conn, run_rows).items()}
 
 
 def build_snapshot(conn, now=None, timer_interval=900, check_liveness=True,

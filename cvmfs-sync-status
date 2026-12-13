@@ -106,13 +106,14 @@ def snapshot_from(args, entries=False):
     """The status.json document; with entries=True also the entries.json document, as a pair."""
     conn = open_db(args.db)
     try:
-        snap = sync_status.build_snapshot(conn, timer_interval=args.timer_interval,
+        now = time.time()  # one clock reading, so both files carry the same generated_at
+        snap = sync_status.build_snapshot(conn, now=now, timer_interval=args.timer_interval,
                                           check_liveness=not args.no_liveness,
                                           repository=args.repository)
         if not entries:
             return snap
         try:
-            lookup = sync_status.build_entries(conn, repository=args.repository)
+            lookup = sync_status.build_entries(conn, now=now, repository=args.repository)
         except Exception as exc:
             print("Could not build entries.json (status.json is still exported): %s"
                   % sync_status.sanitize_error(exc), file=sys.stderr)
@@ -370,10 +371,7 @@ def cmd_export(args):
         prefix = prefix + '/' if prefix else ''
         client = s3_client(args.s3_endpoint, args.s3_region)
         try:
-            # entries.json first, so that a page that sees entries_url in status.json finds the file.
-            for name, body in ((ENTRIES_FILE, entries_bytes), ('status.json', status_bytes)):
-                if body is None:
-                    continue
+            def put_json(name, body):
                 if use_gzip:
                     # mtime=0 keeps the bytes identical for identical content.
                     s3_put(client, args.s3_bucket, prefix + name, gzip.compress(body, mtime=0),
@@ -382,6 +380,19 @@ def cmd_export(args):
                 else:
                     s3_put(client, args.s3_bucket, prefix + name, body,
                            'application/json; charset=utf-8', 'no-cache, max-age=0', args.s3_acl)
+
+            # entries.json first, so that a page that sees entries_url in status.json finds the file.
+            # If it fails, status.json is still uploaded (the previous entries.json may still be in
+            # the bucket, and the page copes with a missing one) and the command exits 1.
+            if entries_bytes is not None:
+                try:
+                    put_json(ENTRIES_FILE, entries_bytes)
+                except Exception as exc:
+                    print("S3 upload of %s to bucket %s failed (status.json is still uploaded): %s"
+                          % (ENTRIES_FILE, args.s3_bucket, sync_status.sanitize_error(exc)),
+                          file=sys.stderr)
+                    rc = 1
+            put_json('status.json', status_bytes)
             if dashboard is not None and upload_dashboard:
                 # Re-upload the dashboard only when it changes.
                 marker = os.path.join(args.out, '.index.html.uploaded')

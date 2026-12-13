@@ -4,7 +4,7 @@ name: Status dashboard (GitHub Pages)
 on:
   push:
     branches: [master]
-    paths: ['status/index.html', 'status/build_pages.py', '.github/workflows/status-pages.yml']
+    paths: ['status/index.html', 'status/build_pages.py', 'status/check_chartjs_sri.sh', '.github/workflows/status-pages.yml']
   workflow_dispatch:
 
 permissions:
@@ -36,6 +36,9 @@ jobs:
           fi
       - uses: actions/checkout@v6
         if: steps.check.outputs.configured == 'true'
+      - name: Check the Chart.js integrity hash in the dashboard
+        if: steps.check.outputs.configured == 'true'
+        run: status/check_chartjs_sri.sh
       - uses: actions/configure-pages@v5
         if: steps.check.outputs.configured == 'true'
       - name: Build the page
