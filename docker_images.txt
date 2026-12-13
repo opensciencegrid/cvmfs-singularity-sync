@@ -665,6 +665,8 @@ ghcr.io/gmzsebastian/fleet:latest
 ghcr.io/mattgrayling/jax-snana:latest
 # survey-sim — Survey cadence and efficiency simulation suite
 ghcr.io/nuclear-multimessenger-astronomy/survey-sim:latest
+# roman-slitless — Roman WFI prism and grism spectral extraction
+ghcr.io/skyportal/roman-slitless:latest
 
 #intel
 intel/oneapi-hpckit
