@@ -7,6 +7,11 @@ calling it the same way cvmfs-singularity-sync does, with a simulated clock.
 The timeline is then shifted so that "now" is the real current time.
 
     python3 status/demo_data.py --db /tmp/demo.sqlite --state running
+    python3 status/demo_data.py --db /tmp/demo.sqlite --state publish   # a relink publishing
+
+States: running (an image mid-build), idle, stuck (a build far past its threshold), publish (a
+relink whose publish is in garbage collection), build-publish (a build whose publish is
+processing changes) and cleanup (the publish at the end of a run).
     ./cvmfs-sync-status --db /tmp/demo.sqlite --no-liveness show
 
 All data is simulated; image names come from docker_images.txt.
@@ -123,6 +128,27 @@ class Simulator(object):
         registry, namespace, repo, _ = parse_image(entry)
         return '%s/%s/%s:%s' % (registry, namespace, repo, tag)
 
+    def publish(self, rec, clock, seconds, build=False, gc=False):
+        """Replay the stages of one cvmfs_server publish that takes about `seconds` in all.
+
+        Uses its own random generator, so the rest of the simulation is the same with or without
+        publish stages.
+        """
+        r = self.stage_rng
+        plan = [('starting', 0.03), ('processing', 0.5 if build else 0.04), ('uploading', 0.15 if build else 0.03),
+                ('committing', 0.2), ('finishing_uploads', 0.02), ('exporting_manifest', 0.02)]
+        if r.random() < 0.1:
+            plan.append(('removing_tags', 0.3))
+        plan += [('tagging', 0.04), ('flushing', 0.02), ('signing', 0.03)]
+        if gc or r.random() < 0.03:
+            plan.append(('gc', 2.0))
+        plan.append(('remounting', 0.03))
+        weight = sum(w for _, w in plan)
+        for name, w in plan:
+            rec.publish_stage(name)
+            clock.advance(seconds * w / weight * r.uniform(0.8, 1.2))
+        rec.publish_done()
+
     def image_size(self):
         return int(min(18e9, max(40e6, self.rng.lognormvariate(math.log(1.4e9), 1.0))))
 
@@ -150,18 +176,19 @@ class Simulator(object):
                     build_s = 45 + size / rng.uniform(3.5e6, 7e6) * rng.lognormvariate(0, 0.25)
                 clock.advance(build_s)
                 rec.phase_done()
+                rec.info(items_total=int(size / 60e3))
                 rec.phase('move')
                 clock.advance(size / 400e6 + rng.uniform(2, 10))
                 rec.phase_done()
                 rec.note('relinked')
                 rec.note('built')
                 rec.phase('publish')
-                clock.advance(15 + size / rng.uniform(40e6, 80e6))
+                self.publish(rec, clock, 15 + size / rng.uniform(40e6, 80e6), build=True)
                 rec.phase_done()
             elif outcome == 'relinked':
                 rec.note('relinked')
                 rec.phase('publish')
-                clock.advance(rng.uniform(12, 45))
+                self.publish(rec, clock, rng.uniform(12, 45))
                 rec.phase_done()
             else:
                 rec.note('unchanged')
@@ -170,8 +197,8 @@ class Simulator(object):
         rec.image_end(retval, last_error if retval else None)
 
     def run(self, rec, clock, entries, forced=None, stop_at=None, abort_at=None, recent_failing=False,
-            new_entries=None):
-        """Simulate one sync run.  Returns 'done', 'stopped' or 'aborted'."""
+            new_entries=None, stop_in_cleanup=False):
+        """Simulate one sync run.  Returns 'done', 'stopped', 'aborted' or 'cleanup'."""
         rng = self.rng
         forced = forced or {}
         new_entries = new_entries if new_entries is not None else set()
@@ -239,7 +266,11 @@ class Simulator(object):
                     attempts = 2 if rng.random() < 0.001 else 1
                     self.check(rec, clock, image, outcome, size=size, attempts=attempts)
             rec.run_phase('cleanup')
-            clock.advance(rng.uniform(150, 420))
+            if stop_in_cleanup:
+                return 'cleanup', None
+            cleanup_s = rng.uniform(150, 420)
+            clock.advance(cleanup_s * 0.4)      # removing unlisted images
+            self.publish(rec, clock, cleanup_s * 0.6)
             rec.finish_run(1 if self.persistent else 0)
         return 'done', None
 
@@ -248,9 +279,13 @@ def shift_timestamps(conn, offset):
     columns = {
         'runs': ('started_at', 'finished_at', 'cleanup_started_at'),
         'run_entries': ('started_at', 'finished_at'),
-        'image_runs': ('started_at', 'finished_at', 'phase_started_at'),
+        'image_runs': ('started_at', 'finished_at', 'phase_started_at', 'pub_stage_started_at',
+                       'pub_last_output_at'),
         'entry_first_seen': ('first_seen_at', 'first_published_at'),
+        'publish_stages': ('started_at',),
     }
+    if 'pub_stage_started_at' in sync_status._table_columns(conn, 'runs'):
+        columns['runs'] += ('pub_stage_started_at', 'pub_last_output_at')
     for table, cols in columns.items():
         sets = ', '.join('%s = %s + ?' % (c, c) for c in cols)
         conn.execute('UPDATE %s SET %s' % (table, sets), (offset,) * len(cols))
@@ -298,12 +333,23 @@ def add_demo_extras(conn, now):
     conn.commit()
 
 
+def set_demo_now(conn, now):
+    conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('demo_now', ?)", (repr(now),))
+    conn.commit()
+
+
 def reanchor(conn, state):
     """Shift an existing demo database so that "now" is the real current time again.
 
-    The generator leaves the active image 1102 s into its phase (running) or 2 h 1300 s (stuck),
-    and an idle database 35 s after its last run ended.
+    The generator records its "now" in meta (demo_now).  Older demo databases have none: their
+    active image is 1102 s into its phase (running) or 2 h 1300 s (stuck), and an idle database
+    is 35 s after its last run ended.
     """
+    row = conn.execute("SELECT value FROM meta WHERE key = 'demo_now'").fetchone()
+    if row is not None:
+        shift_timestamps(conn, time.time() - float(row[0]))
+        set_demo_now(conn, time.time())
+        return
     if state == 'idle':
         last = conn.execute("SELECT MAX(finished_at) FROM runs WHERE state = 'completed'").fetchone()[0]
         anchor = last + 35
@@ -323,7 +369,8 @@ def main():
                         help="do not simulate: move an existing database's timeline so that now is now")
     parser.add_argument('--db', required=True)
     parser.add_argument('--days', type=int, default=30)
-    parser.add_argument('--state', choices=('running', 'idle', 'stuck'), default='running')
+    parser.add_argument('--state', choices=('running', 'idle', 'stuck', 'publish', 'build-publish', 'cleanup'),
+                        default='running')
     parser.add_argument('--seed', type=int, default=584)
     parser.add_argument('--images', default=os.path.join(os.path.dirname(HERE), 'docker_images.txt'))
     args = parser.parse_args()
@@ -342,6 +389,7 @@ def main():
         all_entries = [l.strip() for l in fp if l.strip() and not l.strip().startswith('#')]
 
     sim = Simulator(all_entries, args.seed)
+    sim.stage_rng = random.Random(args.seed + 1)
     rng = sim.rng
     real_start = time.time()
     t0 = 1.7e9
@@ -411,19 +459,64 @@ def main():
         forced = {sim.full(picks[0], parse_image(picks[0])[3]): ('built', None),
                   sim.full(picks[1], parse_image(picks[1])[3]): ('built', None),
                   sim.full(picks[2], parse_image(picks[2])[3]): ('relinked', None)}
-        result, _ = sim.run(rec, clock, list(all_entries), forced=forced, stop_at=target_image,
-                            recent_failing=True)
-        # Start the current image and leave it mid-build.
+        cleanup = args.state == 'cleanup'
+        result, _ = sim.run(rec, clock, list(all_entries), forced=forced,
+                            stop_at=None if cleanup else target_image, recent_failing=True,
+                            stop_in_cleanup=cleanup)
         with rec.batch():
-            rec.image_start(target_image)
-            rec.attempt(1)
-            rec.phase('manifest')
-            clock.advance(0.6)
-            rec.phase_done()
-            rec.info(image_hash='%064x' % rng.getrandbits(256), compressed_bytes=9123456789)
-            clock.advance(0.2)
-            rec.phase('build')
-        sim_now = clock.t + (1102 if args.state == 'running' else 2 * 3600 + 1300)
+            if cleanup:
+                # The publish at the end of the run, committing the removals.
+                clock.advance(140)
+                for stage, seconds in (('starting', 2.1), ('processing', 38.4), ('uploading', 4.2)):
+                    rec.publish_stage(stage)
+                    clock.advance(seconds)
+                rec.publish_stage('committing')
+                rec.publish_progress(4600, clock.t + 3, force=True)
+                sim_now = clock.t + 75
+            else:
+                # Start the current image.
+                rec.image_start(target_image)
+                rec.attempt(1)
+                rec.phase('manifest')
+                clock.advance(0.6)
+                rec.phase_done()
+                clock.advance(0.2)
+            if args.state in ('running', 'stuck'):
+                # Left mid-build.
+                rec.info(image_hash='%064x' % rng.getrandbits(256), compressed_bytes=9123456789)
+                rec.phase('build')
+                sim_now = clock.t + (1102 if args.state == 'running' else 2 * 3600 + 1300)
+            elif args.state == 'publish':
+                # Already in CVMFS under another tag: only the link changes, and the publish is in
+                # a long, quiet garbage collection.
+                rec.info(image_hash='%064x' % rng.getrandbits(256), compressed_bytes=1268417531)
+                rec.note('relinked')
+                rec.phase('publish')
+                for stage, seconds in (('starting', 1.8), ('processing', 0.9), ('uploading', 0.4),
+                                       ('committing', 6.3), ('finishing_uploads', 0.5),
+                                       ('exporting_manifest', 1.2), ('removing_tags', 48.0),
+                                       ('tagging', 2.6), ('flushing', 0.7), ('signing', 1.1)):
+                    rec.publish_stage(stage)
+                    clock.advance(seconds)
+                rec.publish_stage('gc')
+                rec.publish_progress(0, clock.t + 0.4, force=True)
+                sim_now = clock.t + 11 * 60 + 23
+            elif args.state == 'build-publish':
+                # A new build, now publishing: about a quarter of its items processed.
+                rec.info(image_hash='%064x' % rng.getrandbits(256), compressed_bytes=3870211433)
+                rec.phase('build')
+                clock.advance(1612)
+                rec.phase_done()
+                rec.info(items_total=48217)
+                rec.note('relinked')
+                rec.note('built')
+                rec.phase('publish')
+                rec.publish_stage('starting')
+                clock.advance(2.4)
+                rec.publish_stage('processing')
+                clock.advance(95)
+                rec.publish_progress(12300, clock.t - 1.5, force=True)
+                sim_now = clock.t + 20
         run_no += 1
     if rec._conn is not None:
         rec._conn.commit()
@@ -431,6 +524,7 @@ def main():
     conn = sync_status.connect(args.db)
     sync_status.prune(conn, now=sim_now)
     shift_timestamps(conn, time.time() - sim_now)
+    set_demo_now(conn, time.time())
     add_demo_extras(conn, time.time())
     conn.execute('VACUUM')
     conn.close()

@@ -855,3 +855,110 @@ class DashboardBehaviourTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class DashboardPublishStagesTest(unittest.TestCase):
+    """The publish stages, the skipped phases and the item progress (functions run in node)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.html = read_page()
+        cls.script = script_of(cls.html)
+
+    def run_node(self, body):
+        node = shutil.which('node')
+        if not node:
+            self.skipTest('node is not installed')
+        s = self.script
+
+        def block(start):
+            # A top-level const, possibly spanning lines: up to the first line that ends with ';'.
+            begin = s.index(start)
+            return s[begin:s.index(';\n', begin) + 1]
+
+        parts = [
+            "const NONE = '-'; const nf = new Intl.NumberFormat('en-US');",
+            block('const fmtNum ='),
+            block('const PHASES ='),
+            block('const PUBLISH_STAGE_LABEL ='),
+            block('const PUBLISH_BAR_MIN_ITEMS ='),
+            function_body_text(s, 'function phaseStates(phase, ran, path)'),
+            function_body_text(s, 'function stageLabel(name)'),
+            function_body_text(s, 'function publishItems(pub)'),
+        ]
+        res = subprocess.run([node, '-e', '\n'.join(parts) + '\n' + body], stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, universal_newlines=True, timeout=30)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return __import__('json').loads(res.stdout)
+
+    def test_phase_states(self):
+        out = self.run_node("""console.log(JSON.stringify({
+          old: phaseStates('publish'),
+          oldManifest: phaseStates('manifest'),
+          relink: phaseStates('publish', ['manifest', 'publish'], 'relink'),
+          relinkBetween: phaseStates(null, ['manifest'], 'relink'),
+          build: phaseStates('publish', ['manifest', 'build', 'move', 'publish'], 'build'),
+          buildNoMove: phaseStates('publish', ['manifest', 'build', 'publish'], 'build'),
+          building: phaseStates('build', ['manifest', 'build'], 'build'),
+          unchanged: phaseStates(null, ['manifest'], 'unchanged'),
+          unknown: phaseStates('manifest', ['manifest']),
+        }));""")
+        # Without phases_ran (an older exporter): everything before the current phase is done.
+        self.assertEqual(out['old'], ['done', 'done', 'done', 'now'])
+        self.assertEqual(out['oldManifest'], ['now', '', '', ''])
+        self.assertEqual(out['relink'], ['done', 'skipped', 'skipped', 'now'])
+        self.assertEqual(out['relinkBetween'], ['done', 'skipped', 'skipped', ''])
+        self.assertEqual(out['build'], ['done', 'done', 'done', 'now'])
+        self.assertEqual(out['buildNoMove'], ['done', 'done', 'skipped', 'now'])
+        self.assertEqual(out['building'], ['done', 'now', '', ''])
+        self.assertEqual(out['unchanged'], ['done', 'skipped', 'skipped', 'skipped'])
+        self.assertEqual(out['unknown'], ['now', '', '', ''])
+
+    def test_item_progress(self):
+        out = self.run_node("""console.log(JSON.stringify({
+          build: publishItems({ stage: 'processing', items_done: 12300, items_total: 48217 }),
+          over: publishItems({ stage: 'processing', items_done: 50000, items_total: 48217 }),
+          noTotal: publishItems({ stage: 'processing', items_done: 4600 }),
+          relink: publishItems({ stage: 'processing', items_done: 0, items_total: 7 }),
+          small: publishItems({ stage: 'processing', items_done: 100, items_total: 300 }),
+          later: publishItems({ stage: 'committing', items_done: 48200, items_total: 48217 }),
+          old: publishItems({ stage: 'processing' }),
+          labels: [stageLabel('gc'), stageLabel('removing_tags'), stageLabel('some_new_stage')],
+        }));""")
+        self.assertEqual(out['build']['text'], 'about 12,300 of 48,217 items processed')
+        self.assertAlmostEqual(out['build']['frac'], 12300 / 48217)
+        self.assertEqual(out['over']['text'], 'about 48,217 of 48,217 items processed')
+        self.assertEqual(out['over']['frac'], 1)
+        self.assertEqual(out['noTotal'], {'frac': None, 'text': 'about 4,600 items processed so far'})
+        self.assertIsNone(out['relink'])            # a relink has no bar and nothing to count
+        self.assertEqual(out['small'], {'frac': None, 'text': 'about 100 items processed so far'})
+        self.assertIsNone(out['later'])
+        self.assertIsNone(out['old'])
+        self.assertEqual(out['labels'], ['Garbage collection', 'Removing old auto tags', 'some new stage'])
+
+    def test_stage_labels_match_the_recorder(self):
+        import sys
+        sys.path.insert(0, ROOT)
+        import sync_status
+        page = self.run_node('console.log(JSON.stringify(Object.entries(PUBLISH_STAGE_LABEL)));')
+        self.assertEqual([tuple(p) for p in page], list(sync_status.PUBLISH_STAGES))
+
+    def test_publish_block_is_quiet_and_optional(self):
+        body = function_body(self.script, 'function publishBlock(pub)')
+        # Nothing in it is announced: no live region, the ticking times are plain live text.
+        self.assertNotIn('aria-live', body)
+        self.assertNotIn("role: 'status'", body)
+        self.assertIn('if (!pub || !pub.stage) return null;', body)
+        # Silence is information, not an alarm: no warning or critical colour.
+        self.assertNotIn('warning', body)
+        self.assertNotIn('critical', body)
+        self.assertIn('PUBLISH_QUIET_S', body)
+        current = function_body(self.script, 'function currentCard(sync, cur)')
+        self.assertIn('publishBlock(cur.publish)', current)
+        self.assertIn('phaseSteps(cur.phase, cur.phases_ran, cur.path)', current)
+        self.assertIn('(cur && publishBlock(cur.publish))', current)   # the cleanup publish
+        # The skipped look has screen reader text, like "done".
+        self.assertIn("text: ' ' + states[i]", function_body(self.script, 'function phaseSteps(phase, ran, path)'))
+        self.assertIn('.step.skipped', self.html)
+        # The History card only appears when the exporter sends the statistics.
+        self.assertIn("if (!data) return null;", function_body(self.script, 'function publishTimeCard()'))

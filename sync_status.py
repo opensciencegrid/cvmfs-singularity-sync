@@ -16,15 +16,20 @@ import fnmatch
 import functools
 import hashlib
 import json
+import codecs
 import os
 import re
+import select
+import signal
 import socket
 import sqlite3
+import subprocess
 import sys
+import threading
 import time
 from urllib.parse import quote
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 SNAPSHOT_SCHEMA = 1
 ENTRIES_SCHEMA = 1
 
@@ -47,6 +52,10 @@ DEFAULT_REGISTRY = 'registry.hub.docker.com'
 STUCK_MIN_SECONDS = 2 * 3600
 # After this many internal errors the recorder turns itself off for the run.
 MAX_RECORDER_ERRORS = 20
+# Publish progress (items processed, time of the last output) is written at most this often.
+PUBLISH_PROGRESS_SECONDS = 5.0
+# Finished publish stages are kept this long: enough for the statistics.
+KEEP_PUBLISH_STAGES_DAYS = 30
 
 DAY = 86400
 
@@ -113,6 +122,19 @@ CREATE INDEX IF NOT EXISTS image_runs_run     ON image_runs(run_id, finished_at)
 CREATE INDEX IF NOT EXISTS image_runs_image   ON image_runs(image, finished_at);
 CREATE INDEX IF NOT EXISTS image_runs_outcome ON image_runs(outcome, finished_at);
 
+-- One row per finished stage of a `cvmfs_server publish` (schema 2): where publish time goes.
+-- image_run_id is NULL for the publish at the end of the cleanup.
+CREATE TABLE IF NOT EXISTS publish_stages (
+  id           INTEGER PRIMARY KEY,
+  run_id       INTEGER NOT NULL,
+  image_run_id INTEGER,
+  stage        TEXT NOT NULL,
+  started_at   REAL NOT NULL,
+  seconds      REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS publish_stages_image ON publish_stages(image_run_id);
+CREATE INDEX IF NOT EXISTS publish_stages_run   ON publish_stages(run_id, started_at);
+
 CREATE TABLE IF NOT EXISTS entry_first_seen (
   entry              TEXT PRIMARY KEY,
   first_seen_at      REAL,
@@ -122,16 +144,85 @@ CREATE TABLE IF NOT EXISTS entry_first_seen (
 );
 """
 
+# Columns added after schema 1.  A database written by older code lacks them: writers add them
+# when they connect (migrate()), and readers must treat every one of them as optional, because
+# the exporter can run new code against a database that an older sync is still writing.
+ADDED_COLUMNS = (
+    # What the current attempt turned out to be (unchanged/relinked/built), as soon as known.
+    ('image_runs', 'outcome_hint', 'TEXT'),
+    # The phases the current attempt actually ran, comma separated, in order.
+    ('image_runs', 'phases_ran', 'TEXT'),
+    # Entries in the built sandbox: the size of the publish, for "N of M items processed".
+    ('image_runs', 'items_total', 'INTEGER'),
+    # The publish in progress, for the image (image_runs) or the end-of-run cleanup (runs).
+    ('image_runs', 'pub_stage', 'TEXT'),
+    ('image_runs', 'pub_stage_started_at', 'REAL'),
+    ('image_runs', 'pub_last_output_at', 'REAL'),
+    ('image_runs', 'pub_items_done', 'INTEGER'),
+    ('runs', 'pub_stage', 'TEXT'),
+    ('runs', 'pub_stage_started_at', 'REAL'),
+    ('runs', 'pub_last_output_at', 'REAL'),
+    ('runs', 'pub_items_done', 'INTEGER'),
+)
+
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
+def _table_columns(conn, table):
+    return set(row[1] for row in conn.execute('PRAGMA table_info(%s)' % table))
+
+
+def _has_table(conn, table):
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                        (table,)).fetchone() is not None
+
+
+def migrate(conn):
+    """Add the columns that newer code uses to a database created by older code.
+
+    Idempotent; every added column is nullable, so older code keeps working on the result.
+    Returns the list of "table.column" names added.
+    """
+    added = []
+    existing = {}
+    for table, column, kind in ADDED_COLUMNS:
+        if table not in existing:
+            existing[table] = _table_columns(conn, table)
+        if column not in existing[table]:
+            conn.execute('ALTER TABLE %s ADD COLUMN %s %s' % (table, column, kind))
+            existing[table].add(column)
+            added.append('%s.%s' % (table, column))
+    conn.execute("INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', ?)",
+                 (str(SCHEMA_VERSION),))
+    conn.execute("UPDATE meta SET value = ? WHERE key = 'schema_version' AND CAST(value AS INTEGER) < ?",
+                 (str(SCHEMA_VERSION), SCHEMA_VERSION))
+    conn.commit()
+    return added
+
+
+def schema_complete(conn):
+    """True if the database has every column and table this code writes."""
+    if not _has_table(conn, 'publish_stages'):
+        return False
+    tables = {}
+    for table, column, _ in ADDED_COLUMNS:
+        if table not in tables:
+            tables[table] = _table_columns(conn, table)
+        if column not in tables[table]:
+            return False
+    return True
+
+
 def connect(path, readonly=False, timeout=2.0):
     """Open the status database.
 
     Read-only connections use SQLite's ``mode=ro`` so readers cannot modify
-    anything.  Read-write connections create the schema if needed.
+    anything.  Read-write connections create the schema if needed and add
+    columns that a database from older code lacks; if that fails (the
+    database is busy), the connection is still returned and the caller can
+    check schema_complete().
     """
     if readonly:
         uri = 'file:%s?mode=ro' % quote(os.path.abspath(path))
@@ -141,11 +232,23 @@ def connect(path, readonly=False, timeout=2.0):
         conn.execute('PRAGMA journal_mode=WAL')
         conn.execute('PRAGMA synchronous=NORMAL')
         conn.executescript(SCHEMA)
-        conn.execute("INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', ?)",
-                     (str(SCHEMA_VERSION),))
         conn.commit()
+        try:
+            migrate(conn)
+        except sqlite3.Error as exc:
+            conn.rollback()
+            print("Status database migration failed (continuing without the new fields): %s" % exc,
+                  file=sys.stderr)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+def _col(row, name):
+    """row[name], or None when the column does not exist (a database from older code)."""
+    try:
+        return row[name]
+    except (IndexError, KeyError):
+        return None
 
 
 _SECRET_RE = re.compile(
@@ -184,6 +287,47 @@ def manifest_size(manifest):
             return None
         total = sum(int(layer.get('size') or 0) for layer in layers)
         return total or None
+    except Exception:
+        return None
+
+
+def platform_digest(manifest, os_name='linux', architecture='amd64'):
+    """The digest of one platform's manifest in a manifest list or OCI index, or None.
+
+    Used only for the size shown on the status page; the sync identifies the image by the
+    list's own digest, which this does not change.
+    """
+    try:
+        entries = manifest.get('manifests') if isinstance(manifest, dict) else None
+        if not entries:
+            return None
+        for item in entries:
+            platform = item.get('platform') or {}
+            if platform.get('os') == os_name and platform.get('architecture') == architecture \
+                    and item.get('digest'):
+                return item['digest']
+        return None
+    except Exception:
+        return None
+
+
+def count_tree(path, time_limit=20.0, clock=time.monotonic):
+    """Number of entries (files, directories, symlinks) under path, path itself included.
+
+    Symlinks are counted, not followed.  Returns None on error or when counting takes longer
+    than time_limit seconds, so a huge or slow tree never holds up the sync for long.
+    """
+    try:
+        if not os.path.isdir(path) or os.path.islink(path):
+            return None
+        deadline = clock() + time_limit
+        errors = []
+        total = 1
+        for _, dirnames, filenames in os.walk(path, onerror=errors.append):
+            total += len(dirnames) + len(filenames)
+            if clock() > deadline:
+                return None
+        return None if errors else total
     except Exception:
         return None
 
@@ -261,6 +405,277 @@ def _run_counts(conn, run_id):
 
 
 # ---------------------------------------------------------------------------
+# Following `cvmfs_server publish` (used by the sync)
+# ---------------------------------------------------------------------------
+
+# The stages of a publish, in the order cvmfs_server prints them, with the label the page shows.
+# Keep in step with PUBLISH_STAGE_LABEL in status/index.html.
+PUBLISH_STAGES = (
+    ('starting', 'Starting'),
+    ('processing', 'Processing changes'),
+    ('uploading', 'Uploading files'),
+    ('hardlinks', 'Processing hardlinks'),
+    ('bundles', 'Processing file bundles'),
+    ('committing', 'Committing catalogs'),
+    ('finishing_uploads', 'Finishing uploads'),
+    ('exporting_manifest', 'Exporting manifest'),
+    ('removing_tags', 'Removing old auto tags'),
+    ('tagging', 'Tagging'),
+    ('flushing', 'Flushing buffers'),
+    ('signing', 'Signing manifest'),
+    ('gc', 'Garbage collection'),
+    ('remounting', 'Remounting'),
+)
+PUBLISH_STAGE_ORDER = dict((name, i) for i, (name, _) in enumerate(PUBLISH_STAGES))
+
+# The start of the stdout line that begins each stage (cvmfs_server_publish.sh, swissknife_sync.cc,
+# sync_mediator.cc).  Other lines are passed through and otherwise ignored.
+PUBLISH_MARKERS = (
+    (b"Using auto tag '", 'starting'),
+    (b'Swissknife Sync: Processing changes', 'processing'),
+    (b'Waiting for upload of files before committing', 'uploading'),
+    (b'Processing hardlinks', 'hardlinks'),
+    (b'Processing file bundles', 'bundles'),
+    (b'Committing file catalogs', 'committing'),
+    (b'Serialized committing of file catalogs', 'committing'),
+    (b'Swissknife Sync: Wait for all uploads to finish', 'finishing_uploads'),
+    (b'Swissknife Sync: Exporting repository manifest', 'exporting_manifest'),
+    (b'Removing outdated automatically generated tags for', 'removing_tags'),
+    (b'Tagging ', 'tagging'),
+    (b'Flushing file system buffers', 'flushing'),
+    (b'Signing new manifest', 'signing'),
+    (b'Running automatic garbage collection', 'gc'),
+    (b'Remounting newly created repository revision', 'remounting'),
+    (b'Forcing remount', 'remounting'),
+)
+
+# While processing changes, cvmfs_server prints one dot, with no newline, per this many items.
+PUBLISH_ITEMS_PER_DOT = 100
+# A line longer than this is only kept in part: enough to recognise a stage marker.
+_MAX_LINE = 4096
+
+
+class PublishOutputParser(object):
+    """Follows the stdout of `cvmfs_server publish` as it arrives, in chunks of any size.
+
+    feed() takes raw bytes (lines may be split across chunks, dots arrive with no newline) and
+    returns the stages entered, in order.  Pure: it never writes anything; `clock` only stamps
+    last_output_at.
+    """
+
+    def __init__(self, clock=time.time):
+        self._clock = clock
+        self.stage = 'starting'
+        self.dots = 0
+        self.last_output_at = None
+        self._line = bytearray()
+        self._dots_only = True      # the current line so far is nothing but dots
+
+    @property
+    def items_done(self):
+        """Changed items processed so far, from the dots (a lower bound, in steps of 100)."""
+        return self.dots * PUBLISH_ITEMS_PER_DOT
+
+    def feed(self, data):
+        if not data:
+            return []
+        self.last_output_at = self._clock()
+        entered = []
+        for line_part, newline in self._split(data):
+            if self._dots_only:
+                stripped = line_part.lstrip(b'.')
+                if self.stage == 'processing':
+                    self.dots += len(line_part) - len(stripped)
+                if stripped:
+                    self._dots_only = False
+                line_part = stripped
+            if len(self._line) < _MAX_LINE:
+                self._line += line_part[:_MAX_LINE - len(self._line)]
+            if newline:
+                self._end_line(entered)
+        return entered
+
+    def close(self):
+        """The output ended: a last line without a newline still counts."""
+        entered = []
+        if self._line:
+            self._end_line(entered)
+        return entered
+
+    @staticmethod
+    def _split(data):
+        start = 0
+        while True:
+            end = data.find(b'\n', start)
+            if end < 0:
+                if start < len(data):
+                    yield data[start:], False
+                return
+            yield data[start:end], True
+            start = end + 1
+
+    def _end_line(self, entered):
+        line = bytes(self._line).strip()
+        self._line = bytearray()
+        self._dots_only = True
+        for prefix, stage in PUBLISH_MARKERS:
+            if line.startswith(prefix):
+                if stage != self.stage:
+                    self.stage = stage
+                    entered.append(stage)
+                return
+
+
+def _wait_status(returncode):
+    """A Popen return code as os.system() reports it: exit code << 8, or the signal number."""
+    if returncode < 0:
+        return -returncode
+    return returncode << 8
+
+
+class _DeferSignals(object):
+    """While a publish runs, keep this process alive until the child has exited.
+
+    Like system(3), SIGINT and SIGQUIT are ignored here (the child still gets them from the
+    terminal).  SIGTERM and SIGHUP are held and delivered again once the child has exited, so the
+    sync never dies while cvmfs_server is writing to a pipe that only it reads.  Only possible in
+    the main thread; elsewhere this does nothing.
+    """
+    IGNORED = ('SIGINT', 'SIGQUIT')
+    DEFERRED = ('SIGTERM', 'SIGHUP')
+
+    def __init__(self):
+        self.pending = []
+        self._saved = {}
+
+    def __enter__(self):
+        if threading.current_thread() is not threading.main_thread():
+            return self
+        for name in self.IGNORED + self.DEFERRED:
+            signum = getattr(signal, name, None)
+            if signum is None:
+                continue
+            try:
+                self._saved[signum] = signal.signal(signum, self._handler)
+            except (ValueError, OSError):
+                pass
+        return self
+
+    def _handler(self, signum, frame):
+        if signal.Signals(signum).name in self.DEFERRED and signum not in self.pending:
+            self.pending.append(signum)
+
+    def __exit__(self, *exc):
+        for signum, previous in self._saved.items():
+            try:
+                signal.signal(signum, previous if previous is not None else signal.SIG_DFL)
+            except (ValueError, OSError):
+                pass
+        for signum in self.pending:
+            os.kill(os.getpid(), signum)
+        return False
+
+
+class _PassThrough(object):
+    """Writes the child's raw stdout bytes to our stdout, exactly as they came."""
+
+    def __init__(self, out=None):
+        if out is None:
+            sys.stdout.flush()      # what we printed before goes first
+            out = sys.stdout
+        self._binary = getattr(out, 'buffer', None)
+        self._text = out
+        self._decoder = codecs.getincrementaldecoder('utf-8')('replace')
+        self.broken = False
+
+    def write(self, data):
+        if self.broken:
+            return
+        try:
+            if self._binary is not None:
+                self._binary.write(data)
+                self._binary.flush()
+            else:   # a text stream with no bytes layer (tests redirecting stdout)
+                self._text.write(self._decoder.decode(data))
+                self._text.flush()
+        except Exception:
+            # Our stdout is gone; keep draining the pipe so the child can finish its publish.
+            self.broken = True
+
+
+def run_publish(argv, recorder=None, out=None, clock=time.time, poll_seconds=5.0):
+    """Run `cvmfs_server publish` (argv), passing its stdout through unchanged, and report its
+    stages to recorder (publish_stage, publish_progress, publish_done).
+
+    stderr is inherited.  Returns the status os.system() would have returned (0 on success).
+    The child is always waited for, also on an exception or a signal.  Following the output is
+    best effort: if the parser or the recorder fails, the output is still passed through.
+    """
+    try:
+        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, bufsize=0)
+    except OSError as exc:
+        print("%s: %s" % (argv[0], exc), file=sys.stderr)
+        return 127 << 8     # what the shell of os.system() returns for a missing command
+
+    sink = _PassThrough(out)
+    parser = PublishOutputParser(clock=clock)
+    follow = [recorder is not None]
+
+    def report(entered=(), done=False):
+        if not follow[0]:
+            return
+        try:
+            for stage in entered:
+                recorder.publish_stage(stage)
+            recorder.publish_progress(parser.items_done, parser.last_output_at)
+            if done:
+                recorder.publish_done()
+        except Exception:
+            follow[0] = False
+
+    def parse(data):
+        try:
+            return parser.feed(data)
+        except Exception:
+            follow[0] = False
+            return []
+
+    fd = proc.stdout.fileno()
+    with _DeferSignals():
+        try:
+            report(['starting'])
+            while True:
+                ready, _, _ = select.select([fd], [], [], poll_seconds)
+                if not ready:
+                    report()        # keeps "last output" honest during a quiet stage
+                    continue
+                data = os.read(fd, 65536)
+                if not data:
+                    break
+                sink.write(data)
+                report(parse(data))
+        finally:
+            # Drain whatever is left so the child never blocks on a full pipe, then reap it.
+            try:
+                while True:
+                    data = os.read(fd, 65536)
+                    if not data:
+                        break
+                    sink.write(data)
+                    parse(data)
+            except OSError:
+                pass
+            proc.stdout.close()
+            returncode = proc.wait()
+            try:
+                entered = parser.close()
+            except Exception:
+                entered = []
+            report(entered, done=True)
+    return _wait_status(returncode)
+
+
+# ---------------------------------------------------------------------------
 # Recording (used by the sync)
 # ---------------------------------------------------------------------------
 
@@ -286,6 +701,10 @@ def _best_effort(method):
 
 class NullRecorder(object):
     """Recorder that does nothing; used when --status-db is not given."""
+
+    # The sync skips work that only feeds the status page (counting files, an extra manifest
+    # request for the size) when this is false.
+    enabled = False
 
     def __getattr__(self, name):
         return self._noop
@@ -325,6 +744,15 @@ class StatusRecorder(object):
         self._phase = None
         self._phase_start = None
         self._outcome_hint = None
+        self._phases_ran = []
+        self._v2 = False            # the database has the schema 2 columns and tables
+        self._pub = None            # the publish being followed: {'stage', 'started', 'image'}
+        self._pub_written = None    # (items_done, last_output_at) as last written
+        self._pub_written_at = None
+
+    @property
+    def enabled(self):
+        return not self._disabled
 
     # -- internals ---------------------------------------------------------
 
@@ -357,6 +785,14 @@ class StatusRecorder(object):
 
     def _end_image(self, now, outcome, error):
         self._close_phase(now)
+        if self._pub is not None and self._pub['image'] == self._image_id:
+            self._finish_publish(now)
+        if self._v2:
+            # The hint is the outcome now; the phases that ran only matter for changes.
+            self._conn.execute(
+                "UPDATE image_runs SET outcome_hint = NULL, pub_stage = NULL, pub_stage_started_at = NULL, "
+                "phases_ran = CASE WHEN ? THEN phases_ran END WHERE id = ?",
+                (outcome not in ('unchanged', 'verified'), self._image_id))
         # Hash and size only matter for images that changed; dropping them
         # from the (very common) unchanged rows keeps the database small.
         keep_detail = outcome not in ('unchanged', 'verified')
@@ -373,6 +809,33 @@ class StatusRecorder(object):
                 (now, self._entries[self._entry_idx]))
         self._image_id = None
         self._outcome_hint = None
+        self._phases_ran = []
+
+    def _publish_target(self):
+        """(table, key column, key) of the row that holds the publish in progress."""
+        if self._pub is not None and self._pub['image'] is not None:
+            return 'image_runs', 'id', self._pub['image']
+        return 'runs', 'run_id', self.run_id
+
+    def _finish_stage(self, now):
+        pub = self._pub
+        if pub is None or pub['stage'] is None:
+            return
+        self._conn.execute(
+            "INSERT INTO publish_stages (run_id, image_run_id, stage, started_at, seconds) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (self.run_id, pub['image'], pub['stage'], pub['started'], max(0.0, now - pub['started'])))
+        pub['stage'] = None
+
+    def _finish_publish(self, now):
+        self._finish_stage(now)
+        table, key, value = self._publish_target()
+        self._conn.execute(
+            "UPDATE {0} SET pub_stage = NULL, pub_stage_started_at = NULL, pub_last_output_at = NULL, "
+            "pub_items_done = NULL WHERE {1} = ?".format(table, key), (value,))
+        self._pub = None
+        self._pub_written = None
+        self._pub_written_at = None
 
     # -- run lifecycle -----------------------------------------------------
 
@@ -395,6 +858,7 @@ class StatusRecorder(object):
         if self._conn is None:
             self._conn = connect(self._path)
         conn = self._conn
+        self._v2 = schema_complete(conn)
         now = self._clock()
         self._entries = list(entries)
         self._dry_run = bool(dry_run)
@@ -492,16 +956,25 @@ class StatusRecorder(object):
         self._image_id = cur.lastrowid
         self._phase = None
         self._outcome_hint = None
+        self._phases_ran = []
         self._commit()
 
     @_best_effort
     def attempt(self, number):
         if not self._active() or self._image_id is None:
             return
-        self._close_phase(self._clock())
+        now = self._clock()
+        self._close_phase(now)
+        if self._pub is not None:
+            self._finish_publish(now)
         self._outcome_hint = None
+        self._phases_ran = []
         self._conn.execute("UPDATE image_runs SET attempts = ? WHERE id = ?",
                            (number, self._image_id))
+        if self._v2:
+            self._conn.execute(
+                "UPDATE image_runs SET outcome_hint = NULL, phases_ran = NULL, items_total = NULL "
+                "WHERE id = ?", (self._image_id,))
         self._commit()
 
     @_best_effort
@@ -513,9 +986,14 @@ class StatusRecorder(object):
         self._close_phase(now)
         self._phase = name
         self._phase_start = now
+        if name not in self._phases_ran:
+            self._phases_ran.append(name)
         self._conn.execute(
             "UPDATE image_runs SET phase = ?, phase_started_at = ? WHERE id = ?",
             (name, now, self._image_id))
+        if self._v2:
+            self._conn.execute("UPDATE image_runs SET phases_ran = ? WHERE id = ?",
+                               (','.join(self._phases_ran), self._image_id))
         self._commit()
 
     @_best_effort
@@ -529,18 +1007,103 @@ class StatusRecorder(object):
         self._commit()
 
     @_best_effort
-    def info(self, image_hash=None, compressed_bytes=None):
+    def info(self, image_hash=None, compressed_bytes=None, items_total=None):
         if not self._active() or self._image_id is None:
             return
         self._conn.execute(
             "UPDATE image_runs SET image_hash = COALESCE(?, image_hash), "
             "compressed_bytes = COALESCE(?, compressed_bytes) WHERE id = ?",
             (image_hash, compressed_bytes, self._image_id))
+        if items_total is not None and self._v2:
+            self._conn.execute("UPDATE image_runs SET items_total = ? WHERE id = ?",
+                               (items_total, self._image_id))
         self._commit()
+
+    @_best_effort
+    def count_items(self, path, time_limit=20.0):
+        """Count the entries of the built sandbox at path: about how many items the publish
+        will process.  Takes at most time_limit seconds; skipped on any error."""
+        if not self._active() or self._image_id is None or not self._v2:
+            return None
+        total = count_tree(path, time_limit=time_limit)
+        if total is not None:
+            self._conn.execute("UPDATE image_runs SET items_total = ? WHERE id = ?",
+                               (total, self._image_id))
+            self._commit()
+        return total
 
     def note(self, outcome):
         """Hint how the current attempt changed CVMFS: unchanged/relinked/built."""
         self._outcome_hint = outcome
+        self._save_hint(outcome)
+
+    def outcome_hint(self):
+        """The latest note() of the current attempt, or None."""
+        return self._outcome_hint
+
+    @_best_effort
+    def _save_hint(self, outcome):
+        # Written at once, so the page can tell a relink from a build while it is running.
+        if not self._active() or self._image_id is None or not self._v2:
+            return
+        self._conn.execute("UPDATE image_runs SET outcome_hint = ? WHERE id = ?",
+                           (outcome, self._image_id))
+        self._commit()
+
+    # -- publish stages ----------------------------------------------------
+
+    @_best_effort
+    def publish_stage(self, name):
+        """The `cvmfs_server publish` in progress entered stage `name` (see PUBLISH_STAGES).
+
+        It belongs to the current image, or to the run when there is none (the cleanup).
+        """
+        if not self._active() or not self._v2:
+            return
+        now = self._clock()
+        if self._pub is not None and self._pub['image'] != self._image_id:
+            self._finish_publish(now)   # left over from an image that ended
+        if self._pub is None:
+            self._pub = {'stage': None, 'started': None, 'image': self._image_id}
+        if self._pub['stage'] == name:
+            return
+        self._finish_stage(now)
+        self._pub['stage'] = name
+        self._pub['started'] = now
+        table, key, value = self._publish_target()
+        self._conn.execute(
+            "UPDATE {0} SET pub_stage = ?, pub_stage_started_at = ? WHERE {1} = ?".format(table, key),
+            (name, now, value))
+        self._commit()
+
+    @_best_effort
+    def publish_progress(self, items_done, last_output_at, force=False):
+        """Items processed so far and the time of the publish's last output.  Throttled: written
+        at most every PUBLISH_PROGRESS_SECONDS, and only when something changed."""
+        if not self._active() or self._pub is None:
+            return
+        now = self._clock()
+        values = (items_done or None, last_output_at)
+        if values == self._pub_written:
+            return
+        if not force and self._pub_written_at is not None \
+                and now - self._pub_written_at < PUBLISH_PROGRESS_SECONDS:
+            return
+        table, key, value = self._publish_target()
+        self._conn.execute(
+            "UPDATE {0} SET pub_items_done = ?, pub_last_output_at = ? WHERE {1} = ?".format(table, key),
+            values + (value,))
+        self._commit()
+        self._pub_written = values
+        self._pub_written_at = now
+
+    @_best_effort
+    def publish_done(self):
+        """The publish ended (either way): record the last stage and clear the live fields."""
+        if not self._active() or self._pub is None:
+            return
+        self._finish_publish(self._clock())
+        self._commit()
 
     @_best_effort
     def image_end(self, retval, error=None):
@@ -579,6 +1142,8 @@ class StatusRecorder(object):
         now = self._clock()
         if self._image_id is not None:
             self._end_image(now, 'failed', 'run ended while processing this image')
+        if self._pub is not None:
+            self._finish_publish(now)
         self._close_entry(now)
         counts = _run_counts(self._conn, self.run_id)
         state = 'completed' if exit_code is not None else 'error'
@@ -623,6 +1188,10 @@ def prune(conn, now=None, keep_unchanged_days=3, keep_changes_days=365, keep_ent
         "(SELECT run_id FROM runs WHERE state != 'running' AND started_at < ?)",
         (now - keep_entries_days * DAY,))
     deleted['run_entries'] = cur.rowcount
+    if _has_table(conn, 'publish_stages'):
+        cur = conn.execute("DELETE FROM publish_stages WHERE started_at < ?",
+                           (now - KEEP_PUBLISH_STAGES_DAYS * DAY,))
+        deleted['publish_stages'] = cur.rowcount
     conn.commit()
     return deleted
 
@@ -676,6 +1245,68 @@ def _previous_build(conn, image, exclude_id=None):
     total = sum(v for v in (row['manifest_s'], row['build_s'], row['move_s'], row['publish_s']) if v)
     return {'build_s': _round(row['build_s']), 'total_s': _round(total),
             'finished_at': _iso(row['finished_at']), 'basis': basis}
+
+
+def _image_path(hint, phases):
+    """How the current attempt is publishing the image: build, relink or unchanged (or None)."""
+    if 'build' in phases or hint == 'built':
+        return 'build'
+    if hint == 'relinked':
+        return 'relink'
+    if hint == 'unchanged':
+        return 'unchanged'
+    return None
+
+
+def _publish_info(conn, row, since, image_run_id=None, run_id=None, items_total=None):
+    """current.publish: the stage of the publish in progress, from an image_runs or runs row with
+    the schema 2 pub_* columns, and the stages already finished.  None when not publishing."""
+    stage = _col(row, 'pub_stage')
+    if not stage:
+        return None
+    info = {
+        'stage': stage,
+        'stage_started_at': _iso(_col(row, 'pub_stage_started_at')),
+        'last_output_at': _iso(_col(row, 'pub_last_output_at')),
+        'items_done': _col(row, 'pub_items_done') or 0,
+        'stages': [],
+    }
+    if items_total:
+        info['items_total'] = items_total
+    if _has_table(conn, 'publish_stages'):
+        if image_run_id is not None:
+            rows = conn.execute(
+                "SELECT stage, seconds FROM publish_stages WHERE image_run_id = ? AND started_at >= ? "
+                "ORDER BY started_at, id", (image_run_id, since or 0))
+        else:
+            rows = conn.execute(
+                "SELECT stage, seconds FROM publish_stages WHERE run_id = ? AND image_run_id IS NULL "
+                "AND started_at >= ? ORDER BY started_at, id", (run_id, since or 0))
+        info['stages'] = [{'name': r['stage'], 'seconds': _round(r['seconds'])} for r in rows]
+    return info
+
+
+def _publish_stage_stats(conn, now, seconds=7 * DAY):
+    """Per-stage publish durations: {'image': [...], 'cleanup': [...]}, each in stage order."""
+    if not _has_table(conn, 'publish_stages'):
+        return None
+    groups = {}
+    for row in conn.execute(
+            "SELECT stage, image_run_id IS NULL AS cleanup, seconds FROM publish_stages "
+            "WHERE started_at >= ?", (now - seconds,)):
+        key = ('cleanup' if row['cleanup'] else 'image', row['stage'])
+        groups.setdefault(key, []).append(row['seconds'])
+    if not groups:
+        return None
+    out = {'image': [], 'cleanup': []}
+    for (kind, stage) in sorted(groups, key=lambda k: (k[0], PUBLISH_STAGE_ORDER.get(k[1], 99), k[1])):
+        values = groups[(kind, stage)]
+        out[kind].append({'stage': stage, 'n': len(values),
+                          'p50_s': _round(_percentile(values, 50)),
+                          'p90_s': _round(_percentile(values, 90)),
+                          'max_s': _round(max(values)),
+                          'total_s': _round(sum(values), 0)})
+    return out
 
 
 def _previous_completed_run(conn, before_run_id):
@@ -940,6 +1571,9 @@ def build_snapshot(conn, now=None, timer_interval=900, check_liveness=True,
         current = {}
         if run['phase'] == 'cleanup':
             current = {'activity': 'cleanup', 'started_at': _iso(run['cleanup_started_at'])}
+            publish = _publish_info(conn, run, run['cleanup_started_at'], run_id=run_id)
+            if publish:
+                current['publish'] = publish
         elif current_entry is not None:
             current = {
                 'activity': 'images',
@@ -962,6 +1596,22 @@ def build_snapshot(conn, now=None, timer_interval=900, check_liveness=True,
                 })
                 if img['compressed_bytes']:
                     current['compressed_bytes'] = img['compressed_bytes']
+                # Optional (schema 2 recorder): which phases this attempt ran, and whether it is a
+                # build, a relink or unchanged; absent when the recorder did not write them.
+                phases_ran = _col(img, 'phases_ran')
+                if phases_ran is not None:
+                    current['phases_ran'] = [p for p in phases_ran.split(',') if p]
+                    path = _image_path(_col(img, 'outcome_hint'), current['phases_ran'])
+                    if path:
+                        current['path'] = path
+                items_total = _col(img, 'items_total')
+                if items_total:
+                    current['items_total'] = items_total
+                if img['phase'] == 'publish':
+                    publish = _publish_info(conn, img, img['phase_started_at'], image_run_id=img['id'],
+                                            items_total=items_total)
+                    if publish:
+                        current['publish'] = publish
                 if tags:
                     tag = img['image'].rsplit(':', 1)[-1]
                     if tag in tags:
@@ -1138,6 +1788,9 @@ def build_snapshot(conn, now=None, timer_interval=900, check_liveness=True,
         new_entries.append(item)
     stats['new_entries'] = new_entries
     stats['daily'] = _daily(conn, now)
+    publish_stages = _publish_stage_stats(conn, now)
+    if publish_stages:
+        stats['publish_stages_7d'] = publish_stages
     snap['stats'] = stats
     return snap
 
