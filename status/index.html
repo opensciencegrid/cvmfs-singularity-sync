@@ -4,14 +4,18 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
+<meta name="cvmfs-sync-status-url" content="status.json">
 <title>CVMFS Singularity Sync status</title>
 <!--
   Read-only status dashboard for cvmfs-singularity-sync.
 
-  A static page: it fetches status.json from the same directory (written and
-  uploaded by `cvmfs-sync-status export`) every 30 seconds and renders it.
-  There is no API and nothing to write to.  All data is inserted with
-  textContent, never as HTML.
+  A static page: it fetches status.json (written and uploaded by
+  `cvmfs-sync-status export`) every 30 seconds and renders it.  The URL comes
+  from the cvmfs-sync-status-url meta tag above, resolved against this page;
+  the default "status.json" means the same directory.  When the page is hosted
+  elsewhere (GitHub Pages) the tag holds the absolute URL of the data and that
+  host needs a CORS rule for this page's origin.  There is no API and nothing
+  to write to.  All data is inserted with textContent, never as HTML.
 -->
 <style>
   :root {
@@ -121,6 +125,28 @@
   }
   .banner.critical { background: var(--crit-wash); }
   .banner .icon { flex: none; margin-top: 1px; }
+
+  /* Loading skeleton and first-load error */
+  .sk-line {
+    height: 12px; border-radius: 6px; margin: 0 0 12px;
+    background: linear-gradient(90deg, var(--wash) 0%, var(--grid) 50%, var(--wash) 100%);
+    background-size: 200% 100%; animation: shimmer 1.6s ease-in-out infinite;
+  }
+  .sk-line.tall { height: 40px; border-radius: 8px; }
+  .sk-line.last { margin-bottom: 0; }
+  .sk-block { display: flex; gap: 28px; margin: 18px 0 14px; }
+  .sk-block .sk-line { margin: 0; }
+  @keyframes shimmer { 0% { background-position: 100% 0; } 100% { background-position: -100% 0; } }
+  @media (prefers-reduced-motion: reduce) { .sk-line { animation: none; } }
+  .card.load-error { border-left: 4px solid var(--critical); }
+  .card.load-error h2 { font-size: 16px; font-weight: 650; color: var(--ink); margin-bottom: 8px; }
+  .card.load-error p { margin: 0 0 10px; max-width: 80ch; }
+  .card.load-error .url {
+    font-family: var(--mono); font-size: 12.5px; overflow-wrap: anywhere; background: var(--wash);
+    border-radius: 8px; padding: 8px 10px; margin: 0 0 12px;
+  }
+  .card.load-error .actions { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+  .card.load-error .theme-btn { color: var(--ink); padding: 5px 14px; }
 
   /* Grid */
   .grid { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 16px; }
@@ -316,9 +342,9 @@
     </div>
   </header>
   <div id="banners"></div>
-  <main id="app"><div class="card empty">Loading status…</div></main>
+  <main id="app" aria-busy="true"></main>
   <footer>
-    <span>Read-only view of the sync. Data refreshes every 30 seconds.</span>
+    <span>Read-only view of the sync. Data refreshes every 30 seconds while this tab is visible.</span>
     <span id="footer-meta"></span>
   </footer>
 </div>
@@ -328,6 +354,9 @@
 'use strict';
 
 const REFRESH_MS = 30000;
+const FIRST_RETRY_MS = 15000;
+const FETCH_TIMEOUT_MS = 20000;
+const SUPPORTED_SCHEMA = 1;
 const STALE_AFTER_S = 300;
 const SVGNS = 'http://www.w3.org/2000/svg';
 const OUTCOME = {
@@ -337,8 +366,21 @@ const OUTCOME = {
 const PHASES = ['manifest', 'build', 'move', 'publish'];
 const PHASE_LABEL = { manifest: 'Manifest', build: 'Build', move: 'Move', publish: 'Publish' };
 
+const DATA_URL = (() => {
+  const meta = document.querySelector('meta[name="cvmfs-sync-status-url"]');
+  try { return new URL((meta && meta.content) || 'status.json', location.href); }
+  catch (e) { return new URL('status.json', location.href); }
+})();
+const DATA_HOST = DATA_URL.host || DATA_URL.href;
+
 let snap = null;
 let lastFetchOk = null;
+let lastFailure = null;      // {kind, status} of the latest failed fetch
+let shownFailure = null;     // key of the failure currently drawn in the first-load error card
+let inflight = false;
+let lastAttempt = 0;
+let nextAt = null;           // ms timestamp of the next scheduled fetch, or null when paused
+let pollTimer = null;
 let statsWindow = localStorage.getItem('statsWindow') || '24h';
 
 // ---------------------------------------------------------------- helpers
@@ -1007,9 +1049,15 @@ addEventListener('resize', () => {
 function renderBanners() {
   const out = [];
   const gen = ts(snap && snap.generated_at);
-  if (lastFetchOk === false) {
+  if (snap && lastFetchOk === false && lastFailure) {
     out.push(h('div', { class: 'banner critical' }, h('span', { class: 'icon', 'aria-hidden': 'true', text: '⚠' }),
-      h('span', { text: snap ? 'Could not refresh status.json; showing the last data received.' : 'Could not load status.json.' })));
+      h('span', { text: 'Could not refresh the status (' + FAILURE_SHORT[lastFailure.kind](lastFailure) + '); showing the last data received.' })));
+  }
+  if (snap && typeof snap.schema === 'number' && snap.schema > SUPPORTED_SCHEMA) {
+    out.push(h('div', { class: 'banner' }, h('span', { class: 'icon', 'aria-hidden': 'true', text: '⚠' }),
+      h('span', null, h('strong', { text: 'Newer data format. ' }),
+        'The data uses schema ' + snap.schema + ', but this page understands schema ' + SUPPORTED_SCHEMA +
+        '. Some figures may be missing or wrong; reload the page to get the latest version.')));
   }
   if (gen && now() - gen > STALE_AFTER_S) {
     out.push(h('div', { class: 'banner' }, h('span', { class: 'icon', 'aria-hidden': 'true', text: '⚠' }),
@@ -1019,7 +1067,7 @@ function renderBanners() {
   document.getElementById('banners').replaceChildren(...out);
   if (gen) {
     document.getElementById('updated').replaceChildren('Updated ', h('span', { title: fmtWhen(snap.generated_at) }, fmtAgo(snap.generated_at)));
-    document.getElementById('footer-meta').textContent = 'status.json schema ' + snap.schema + ', generated ' + fmtWhen(snap.generated_at);
+    document.getElementById('footer-meta').textContent = 'Data from ' + DATA_HOST + ' · schema ' + snap.schema + ', generated ' + fmtWhen(snap.generated_at);
   }
 }
 
@@ -1033,22 +1081,160 @@ function tick() {
       meter.firstChild.style.width = Math.min(100, ratio * 100).toFixed(1) + '%';
     }
     renderBanners();
+  } else {
+    updateRetry();
   }
 }
 
-async function load() {
-  try {
-    const res = await fetch('status.json', { cache: 'no-store' });
-    if (!res.ok) throw new Error('HTTP ' + res.status);
-    snap = await res.json();
-    lastFetchOk = true;
-    render();
-  } catch (err) {
-    lastFetchOk = false;
-    if (!snap) document.getElementById('app').replaceChildren();
-    renderBanners();
+// ---------------------------------------------------------------- loading and errors
+
+function setPill(label, cls) {
+  document.getElementById('state-pill').replaceChildren(
+    h('span', { class: 'pill' }, h('i', { class: 'dot ' + cls, 'aria-hidden': 'true' }), label));
+}
+
+function renderSkeleton() {
+  const line = (w, extra) => h('div', { class: 'sk-line' + (extra ? ' ' + extra : ''), style: 'width:' + w });
+  const skCard = (span, title, ...body) => h('section', { class: 'card sk ' + span, 'aria-hidden': title ? null : 'true' },
+    title ? h('h2', { text: title }) : h('h2', null, line('40%', 'last')), ...body);
+  setPill('Loading', '');
+  document.getElementById('app').replaceChildren(
+    h('div', { class: 'grid' },
+      skCard('span-8', 'Loading sync status from ' + DATA_HOST,
+        line('55%', 'tall'), line('35%'),
+        h('div', { class: 'sk-block' }, line('120px', 'tall'), line('90px', 'tall')),
+        line('100%'), line('80%', 'last')),
+      skCard('span-4', null, line('50%', 'tall'), line('100%'), line('100%'), line('70%', 'last'))),
+    h('div', { class: 'grid', style: 'margin-top:16px' },
+      skCard('span-4', null, line('90%'), line('75%'), line('85%'), line('60%', 'last')),
+      skCard('span-8', null, line('100%'), line('100%'), line('100%'), line('100%'), line('65%', 'last'))));
+}
+
+const FAILURE_SHORT = {
+  timeout: () => 'the request timed out',
+  http: f => 'HTTP ' + f.status,
+  network: () => 'network error or blocked by CORS',
+  invalid: () => 'the response was not valid',
+};
+
+function failureSentence(f) {
+  switch (f.kind) {
+    case 'timeout': return 'The request timed out after ' + (FETCH_TIMEOUT_MS / 1000) + ' seconds without a complete answer.';
+    case 'http': return 'The data host answered with HTTP ' + f.status + (f.statusText ? ' (' + f.statusText + ')' : '') + ', so the file is missing or not readable.';
+    case 'network': return 'The request failed before any answer arrived: the data host may be unreachable, or its CORS rule may not allow this page\'s origin (' + location.origin + ').';
+    default: return 'The response was not valid status data: it is not JSON or lacks the schema, sync or stats fields.';
   }
 }
+
+function renderLoadError(f) {
+  const key = f.kind + ':' + (f.status || '');
+  if (shownFailure === key) return;
+  shownFailure = key;
+  document.getElementById('app').setAttribute('aria-busy', 'false');
+  setPill('Unavailable', 'critical');
+  document.getElementById('updated').replaceChildren();
+  document.getElementById('app').replaceChildren(
+    h('section', { class: 'card load-error', role: 'alert' },
+      h('h2', { text: 'Could not load the sync status' }),
+      h('p', { text: failureSentence(f) }),
+      h('div', { class: 'url', text: DATA_URL.href }),
+      h('div', { class: 'actions' },
+        h('button', { class: 'theme-btn', type: 'button', onclick: () => poll(true) }, 'Retry now'),
+        h('span', { class: 'muted', id: 'retry-count' }))));
+  updateRetry();
+}
+
+function updateRetry() {
+  const el = document.getElementById('retry-count');
+  if (!el) return;
+  el.textContent = inflight ? 'Trying again now…'
+    : nextAt === null ? 'Paused while this tab is hidden'
+    : 'Trying again in ' + Math.max(0, Math.ceil((nextAt - Date.now()) / 1000)) + ' s';
+}
+
+// ---------------------------------------------------------------- fetching
+
+class FetchFailure extends Error {
+  constructor(kind, status, statusText) { super(kind); this.kind = kind; this.status = status; this.statusText = statusText; }
+}
+
+async function fetchSnapshot() {
+  const ctl = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; ctl.abort(); }, FETCH_TIMEOUT_MS);
+  try {
+    let res;
+    try { res = await fetch(DATA_URL, { cache: 'no-cache', signal: ctl.signal }); }
+    catch (e) { throw new FetchFailure(timedOut ? 'timeout' : 'network'); }
+    if (!res.ok) throw new FetchFailure('http', res.status, res.statusText);
+    let data;
+    try { data = await res.json(); }
+    catch (e) { throw new FetchFailure(timedOut ? 'timeout' : 'invalid'); }
+    const obj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
+    if (!obj(data) || typeof data.schema !== 'number' || !obj(data.sync) || !obj(data.stats)) throw new FetchFailure('invalid');
+    return data;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function schedule(delay) {
+  clearTimeout(pollTimer);
+  pollTimer = null;
+  if (document.hidden) { nextAt = null; updateRetry(); return; }
+  nextAt = Date.now() + delay;
+  pollTimer = setTimeout(() => poll(false), delay);
+  updateRetry();
+}
+
+function retryDelay() { return snap ? REFRESH_MS : FIRST_RETRY_MS; }
+
+async function poll(force) {
+  if (inflight) return;
+  if (document.hidden && !force && snap) { clearTimeout(pollTimer); pollTimer = null; nextAt = null; return; }
+  clearTimeout(pollTimer);
+  pollTimer = null;
+  inflight = true;
+  lastAttempt = Date.now();
+  updateRetry();
+  try {
+    const data = await fetchSnapshot();
+    const prev = snap;
+    snap = data;
+    try {
+      render();
+      document.getElementById('app').setAttribute('aria-busy', 'false');
+      shownFailure = null;
+      lastFetchOk = true;
+      lastFailure = null;
+    } catch (err) {
+      snap = prev;
+      if (prev) { try { render(); } catch (e2) { /* keep whatever is on screen */ } }
+      throw new FetchFailure('invalid');
+    }
+  } catch (err) {
+    lastFetchOk = false;
+    lastFailure = err instanceof FetchFailure ? err : new FetchFailure('network');
+    if (snap) renderBanners(); else renderLoadError(lastFailure);
+  } finally {
+    inflight = false;
+    schedule(lastFetchOk === false ? retryDelay() : REFRESH_MS);
+  }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    clearTimeout(pollTimer);
+    pollTimer = null;
+    nextAt = null;
+    updateRetry();
+    return;
+  }
+  if (inflight) return;
+  const elapsed = Date.now() - lastAttempt;
+  if (elapsed >= REFRESH_MS) poll(false);
+  else schedule(Math.max(0, (lastFetchOk === false ? retryDelay() : REFRESH_MS) - elapsed));
+});
 
 // Theme toggle: auto (follow the OS), light, dark.
 const themeBtn = document.getElementById('theme');
@@ -1065,8 +1251,9 @@ themeBtn.addEventListener('click', () => {
   applyTheme(theme);
 });
 
-load();
-setInterval(load, REFRESH_MS);
+document.getElementById('footer-meta').textContent = 'Data from ' + DATA_HOST;
+renderSkeleton();
+poll(true);
 setInterval(tick, 1000);
 </script>
 </body>
