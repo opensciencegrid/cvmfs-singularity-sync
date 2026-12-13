@@ -958,7 +958,12 @@ class DashboardPublishStagesTest(unittest.TestCase):
         self.assertIn('phaseSteps(cur.phase, cur.phases_ran, cur.path)', current)
         self.assertIn('(cur && publishBlock(cur.publish))', current)   # the cleanup publish
         # The skipped look has screen reader text, like "done".
-        self.assertIn("text: ' ' + states[i]", function_body(self.script, 'function phaseSteps(phase, ran, path)'))
+        steps = function_body(self.script, 'function phaseSteps(phase, ran, path)')
+        self.assertIn("', ' + states[i]", steps)
+        # The order is visible (numbered steps) and spoken ("step 2 of 4").
+        self.assertIn("text: String(i + 1)", steps)
+        self.assertIn("', step ' + (i + 1) + ' of ' + PHASES.length", steps)
+        self.assertIn("'aria-label': 'Phases for this image, in order'", steps)
         self.assertIn('.step.skipped', self.html)
         # The History card only appears when the exporter sends the statistics.
         self.assertIn("if (!data) return null;", function_body(self.script, 'function publishTimeCard()'))

@@ -173,13 +173,13 @@ A publish can take long for reasons unrelated to the image: committing catalogs,
 | Line starts with | Stage |
 |---|---|
 | `Using auto tag '` (or the start of the publish) | `starting`, "Starting" |
-| `Swissknife Sync: Processing changes` | `processing`, "Processing changes" (dots: 100 items each) |
+| `Swissknife Sync: Processing changes` (no prefix before 2.12) | `processing`, "Processing changes" (dots: 100 items each) |
 | `Waiting for upload of files before committing` | `uploading`, "Uploading files" |
 | `Processing hardlinks` | `hardlinks` |
 | `Processing file bundles` | `bundles` |
 | `Committing file catalogs`, `Serialized committing of file catalogs` | `committing`, "Committing catalogs" |
-| `Swissknife Sync: Wait for all uploads to finish` | `finishing_uploads` |
-| `Swissknife Sync: Exporting repository manifest` | `exporting_manifest` |
+| `Swissknife Sync: Wait for all uploads to finish` (no prefix before 2.12) | `finishing_uploads` |
+| `Swissknife Sync: Exporting repository manifest` (no prefix before 2.12) | `exporting_manifest` |
 | `Removing outdated automatically generated tags for` | `removing_tags`, "Removing old auto tags" |
 | `Tagging ` | `tagging` |
 | `Flushing file system buffers` | `flushing` |
@@ -187,7 +187,7 @@ A publish can take long for reasons unrelated to the image: committing catalogs,
 | `Running automatic garbage collection` | `gc`, "Garbage collection" |
 | `Remounting newly created repository revision`, `Forcing remount` | `remounting` |
 
-The markers come from `cvmfs/server/cvmfs_server_publish.sh`, `cvmfs/swissknife_sync.cc` and `cvmfs/sync_mediator.cc`; other lines are ignored. During a quiet stage the wrapper still wakes every 5 seconds, so the recorded time of the last output lags by at most a few seconds.
+The markers come from `cvmfs/server/cvmfs_server_publish.sh`, `cvmfs/swissknife_sync.cc` and `cvmfs/sync_mediator.cc` (checked against releases 2.9.4, 2.10.1, 2.11.0, 2.12.0, 2.13.0 and `devel`); other lines are ignored. Matching is loose so that older and newer releases work: case-insensitive, on the start of the message, after removing leading dots, bracketed tags and a `Swissknife Sync:` prefix (added in 2.12; older releases print `Processing changes...` without it). Progress dots seen before any "Processing changes" line also mean processing. During a quiet stage the wrapper still wakes every 5 seconds, so the recorded time of the last output lags by at most a few seconds.
 
 ## 5. The snapshot: `status.json`
 
@@ -314,8 +314,8 @@ Content, top to bottom:
 3. Banners: a refresh that failed after data was shown, data more than 5 minutes old, and a schema newer than the page knows.
 4. "Needs attention", only when something is abnormal: a possibly stuck phase, an interrupted run or one that ended with an error, images that started failing in the latest run.
 5. The current state: "Current image" (name, source entry and tag position, phase steps, a live timer for the phase, total time on the image, and a meter comparing the build so far with the last build of the same image) with "Run #N" (elapsed, time left, entry progress bar, counts) while running; "Last run #N" when idle.
-   - Phases the image did not need are drawn "skipped" (dashed, struck through, with screen reader text), and a relink says "Already in CVMFS; updating the link for ...". With an older exporter every phase before the current one is drawn done.
-   - During a publish (of an image, or at the end of the cleanup), under the steps: the stage, the time in it, "last output N s ago", for a build "about 12,300 of 48,000 items processed" with a bar, and the stages done with their durations. After 5 minutes without output it says so, as information: garbage collection and catalog commits can be quiet for a long time, so silence alone raises no alarm (the usual "possibly stuck" threshold still applies). None of it is a live region.
+   - The phases are a numbered stepper, 1 Manifest, 2 Build, 3 Move, 4 Publish, joined by a line, so their order is visible (and spoken: "step 2 of 4"). Done is a filled circle, the current phase a blue ring with a bold label, a phase to come an empty circle. Phases the image did not need are "skipped" (dashed circle and line, label struck through, screen reader text), and a relink says "Already in CVMFS; updating the link for ...". With an older exporter every phase before the current one is drawn done.
+   - During a publish (of an image, or at the end of the cleanup), under the steps: the stage, the time in it, "last output N s ago", for a build "about 12,300 of 48,000 items processed" with a bar, and the stages done with their durations. After 5 minutes without output it says it has been quiet, as information: garbage collection and catalog commits can be quiet for a long time, so silence alone raises no alarm (the usual "possibly stuck" threshold still applies). None of it is a live region.
    - History has "Publish time by stage" (last 7 days) when the exporter sends it.
 6. "Up next" (grouped: the rest of the current wildcard, then later entries; when idle, "First up in the next run") and "Recently added to the list" with the time until each entry became available.
 7. "Recently published": images built or linked into CVMFS, with build, publish and size.

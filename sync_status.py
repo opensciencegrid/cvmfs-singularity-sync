@@ -430,24 +430,46 @@ PUBLISH_STAGE_ORDER = dict((name, i) for i, (name, _) in enumerate(PUBLISH_STAGE
 
 # The start of the stdout line that begins each stage (cvmfs_server_publish.sh, swissknife_sync.cc,
 # sync_mediator.cc).  Other lines are passed through and otherwise ignored.
+#
+# Matching is deliberately loose, so that older and newer CVMFS releases work: lines are compared
+# in lower case, after leading dots and whitespace, bracketed tags such as "[INFO]" and a
+# "Swissknife Sync:" style prefix are removed (CVMFS 2.12 added that prefix; 2.11 and older print
+# "Processing changes..." without it), and only the start of the message has to match.  The shell
+# script's messages ("Tagging", "Signing new manifest", ...) are unchanged from 2.9 to 2.13.
 PUBLISH_MARKERS = (
-    (b"Using auto tag '", 'starting'),
-    (b'Swissknife Sync: Processing changes', 'processing'),
-    (b'Waiting for upload of files before committing', 'uploading'),
-    (b'Processing hardlinks', 'hardlinks'),
-    (b'Processing file bundles', 'bundles'),
-    (b'Committing file catalogs', 'committing'),
-    (b'Serialized committing of file catalogs', 'committing'),
-    (b'Swissknife Sync: Wait for all uploads to finish', 'finishing_uploads'),
-    (b'Swissknife Sync: Exporting repository manifest', 'exporting_manifest'),
-    (b'Removing outdated automatically generated tags for', 'removing_tags'),
-    (b'Tagging ', 'tagging'),
-    (b'Flushing file system buffers', 'flushing'),
-    (b'Signing new manifest', 'signing'),
-    (b'Running automatic garbage collection', 'gc'),
-    (b'Remounting newly created repository revision', 'remounting'),
-    (b'Forcing remount', 'remounting'),
+    ('using auto tag', 'starting'),
+    ('processing changes', 'processing'),
+    ('waiting for upload of files', 'uploading'),
+    ('processing hardlinks', 'hardlinks'),
+    ('processing file bundles', 'bundles'),
+    ('committing file catalog', 'committing'),
+    ('serialized committing of file catalog', 'committing'),
+    ('wait for all uploads', 'finishing_uploads'),
+    ('waiting for all uploads', 'finishing_uploads'),
+    ('exporting repository manifest', 'exporting_manifest'),
+    ('removing outdated automatically generated tags', 'removing_tags'),
+    ('removing outdated auto', 'removing_tags'),
+    ('tagging ', 'tagging'),
+    ('flushing file system buffers', 'flushing'),
+    ('signing new manifest', 'signing'),
+    ('running automatic garbage collection', 'gc'),
+    ('running garbage collection', 'gc'),
+    ('remounting newly created repository revision', 'remounting'),
+    ('forcing remount', 'remounting'),
 )
+_MARKER_PREFIX_RE = re.compile(r'^(?:\[[^\]]*\]\s*)*(?:(?:cvmfs_)?swissknife(?:\s+sync)?\s*:\s*)?')
+
+
+def publish_stage_of(line):
+    """The stage a line of `cvmfs_server publish` output starts, or None.  Takes bytes or str."""
+    if isinstance(line, bytes):
+        line = line.decode('utf-8', 'replace')
+    text = _MARKER_PREFIX_RE.sub('', line.strip().lstrip('.').strip().lower(), count=1)
+    for prefix, stage in PUBLISH_MARKERS:
+        if text.startswith(prefix):
+            return stage
+    return None
+
 
 # While processing changes, cvmfs_server prints one dot, with no newline, per this many items.
 PUBLISH_ITEMS_PER_DOT = 100
@@ -484,8 +506,14 @@ class PublishOutputParser(object):
         for line_part, newline in self._split(data):
             if self._dots_only:
                 stripped = line_part.lstrip(b'.')
+                dots = len(line_part) - len(stripped)
+                if dots and self.stage == 'starting':
+                    # Progress dots with no "Processing changes" line seen (a release that words
+                    # it differently): the dots only ever come while changes are processed.
+                    self.stage = 'processing'
+                    entered.append('processing')
                 if self.stage == 'processing':
-                    self.dots += len(line_part) - len(stripped)
+                    self.dots += dots
                 if stripped:
                     self._dots_only = False
                 line_part = stripped
@@ -518,12 +546,10 @@ class PublishOutputParser(object):
         line = bytes(self._line).strip()
         self._line = bytearray()
         self._dots_only = True
-        for prefix, stage in PUBLISH_MARKERS:
-            if line.startswith(prefix):
-                if stage != self.stage:
-                    self.stage = stage
-                    entered.append(stage)
-                return
+        stage = publish_stage_of(line) if line else None
+        if stage is not None and stage != self.stage:
+            self.stage = stage
+            entered.append(stage)
 
 
 def _wait_status(returncode):

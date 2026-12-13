@@ -90,12 +90,19 @@ class ParserTest(unittest.TestCase):
 
     def test_dots_count_only_while_processing_and_only_at_line_start(self):
         parser = sync_status.PublishOutputParser()
-        parser.feed(b'...\nCommitting file catalogs...\n')        # before processing: not counted
-        self.assertEqual(parser.dots, 0)
         parser.feed(b'Swissknife Sync: Processing changes...\n')    # the dots in the marker line
         self.assertEqual(parser.dots, 0)
         parser.feed(b'..\nsome text... with dots.\n...')
         self.assertEqual(parser.dots, 5)
+        parser.feed(b'\nCommitting file catalogs...\n...\n')        # after processing: not counted
+        self.assertEqual(parser.dots, 5)
+
+    def test_dots_without_a_processing_line_mean_processing(self):
+        # A release that words "Processing changes" differently still prints the dots.
+        parser = sync_status.PublishOutputParser()
+        self.assertEqual(parser.feed(b"Using auto tag 'x'\n.."), ['processing'])
+        parser.feed(b'..\nWaiting for upload of files before committing...\n')
+        self.assertEqual(parser.dots, 4)
 
     def test_dots_followed_by_a_marker_on_the_same_line(self):
         # A newline normally ends the dots; recognise the marker even without one.
@@ -150,6 +157,47 @@ class ParserTest(unittest.TestCase):
             parser.feed(b'x' * 10000)
         self.assertLessEqual(len(parser._line), 4096)
         self.assertEqual(parser.feed(b'\nTagging repo\n'), ['tagging'])
+
+    def test_output_of_older_releases(self):
+        # CVMFS 2.9 to 2.11: no "Swissknife Sync: " prefix (added in 2.12), no "Processing file
+        # bundles" (devel only), and the dots end with an empty log line instead of "\n".
+        old = (b"Using auto tag 'generic-2024-03-01T10:02:11Z'\n"
+               b"Processing changes...\n" + b'.' * 42 + b"\n"
+               b"Waiting for upload of files before committing...\n"
+               b"Processing hardlinks...\n"
+               b"Committing file catalogs...\n"
+               b"Wait for all uploads to finish\n"
+               b"Exporting repository manifest\n"
+               b"Tagging singularity.opensciencegrid.org\n"
+               b"Flushing file system buffers\n"
+               b"Signing new manifest\n"
+               b"Running automatic garbage collection\n"
+               b"Remounting newly created repository revision\n")
+        parser = sync_status.PublishOutputParser()
+        self.assertEqual(parser.feed(old) + parser.close(),
+                         ['processing', 'uploading', 'hardlinks', 'committing', 'finishing_uploads',
+                          'exporting_manifest', 'tagging', 'flushing', 'signing', 'gc', 'remounting'])
+        self.assertEqual(parser.items_done, 4200)
+
+    def test_loose_matching(self):
+        cases = {
+            b'Swissknife Sync: Processing changes...': 'processing',
+            b'swissknife sync:   processing changes': 'processing',
+            b'cvmfs_swissknife: Exporting repository manifest': 'exporting_manifest',
+            b'[INFO] Signing new manifest': 'signing',
+            b'  COMMITTING FILE CATALOGS...  ': 'committing',
+            b'Committing file catalog': 'committing',
+            b'Running garbage collection on singularity.opensciencegrid.org': 'gc',
+            b'Removing outdated auto tags': 'removing_tags',
+            b'Waiting for all uploads to finish': 'finishing_uploads',
+            b'...Tagging singularity.opensciencegrid.org': 'tagging',
+            b'Synchronization failed': None,
+            b'Swissknife Sync: Setting repository TTL to 240s': None,
+            b'': None,
+        }
+        for line, stage in cases.items():
+            self.assertEqual(sync_status.publish_stage_of(line), stage, line)
+        self.assertEqual(sync_status.publish_stage_of('Signing new manifest'), 'signing')
 
     def test_stage_names_are_known_and_ordered(self):
         names = [name for name, _ in sync_status.PUBLISH_STAGES]

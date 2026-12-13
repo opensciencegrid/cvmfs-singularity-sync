@@ -334,18 +334,32 @@
   .fig-row { display: flex; gap: 12px 36px; flex-wrap: wrap; margin-top: 18px; }
   .next-line { color: var(--ink-2); font-size: var(--fs-3); margin: 18px 0 0; max-width: 90ch; }
 
-  .steps { display: flex; gap: 6px; flex-wrap: wrap; margin: 14px 0 0; padding: 0; list-style: none; }
-  .step {
-    display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs-2); color: var(--ink-2);
-    padding: 3px 10px 3px 8px; border-radius: 999px; border: 1px solid var(--border);
+  /* The phases of one image, in order: numbered circles joined by a line, read left to right.
+     Done is a filled circle, the current phase a blue ring with a bold label, a phase still to
+     come an empty circle, and a phase this image does not need (a relink has no build) a dashed
+     circle with its label struck through. */
+  .steps { display: flex; align-items: center; flex-wrap: wrap; row-gap: 8px; margin: 14px 0 0; padding: 0; list-style: none; }
+  .step { display: inline-flex; align-items: center; font-size: var(--fs-3); color: var(--ink-2); white-space: nowrap; }
+  .step + .step::before {
+    content: ""; flex: none; width: 22px; height: 0; margin: 0 8px;
+    border-top: 1.5px solid var(--baseline);
   }
-  .step .dot { width: 7px; height: 7px; background: transparent; border: 1.5px solid var(--baseline); }
-  .step.done .dot { background: var(--ink-2); border-color: var(--ink-2); }
-  .step.now { color: var(--ink); font-weight: 600; border-color: var(--series-1); }
-  .step.now .dot { background: var(--series-1); border-color: var(--series-1); }
-  /* A phase this image did not need (a relink has no build): dashed and struck through. */
-  .step.skipped { border-style: dashed; text-decoration: line-through; text-decoration-color: var(--baseline); }
-  .step.skipped .dot { border-style: dashed; }
+  .step.done + .step::before { border-top-color: var(--ink-2); }
+  .step.skipped::before, .step.skipped + .step::before { border-top-style: dashed; }
+  .step-n {
+    flex: none; display: inline-grid; place-items: center; width: 20px; height: 20px; margin-right: 6px;
+    border-radius: 50%; border: 1.5px solid var(--baseline); box-sizing: border-box;
+    font-size: var(--fs-1); font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1;
+  }
+  .step.done .step-n { background: var(--ink-2); border-color: var(--ink-2); color: var(--surface); }
+  .step.now { color: var(--ink); font-weight: 600; }
+  .step.now .step-n { background: var(--track); border: 2px solid var(--series-1); color: var(--ink); }
+  .step.skipped .step-n { border-style: dashed; }
+  .step.skipped .step-l { text-decoration: line-through; text-decoration-color: var(--baseline); }
+  @media (max-width: 420px) {
+    .step { font-size: var(--fs-2); }
+    .step + .step::before { width: 12px; margin: 0 5px; }
+  }
   .path-note { margin: 8px 0 0; font-size: var(--fs-3); color: var(--ink); }
 
   /* The publish in progress: its stage, how long it has been in it, and the stages done. */
@@ -361,7 +375,11 @@
   .pub-done ol { display: contents; list-style: none; }
   .pub-done li { white-space: nowrap; font-variant-numeric: tabular-nums; }
   .pub-done li:not(:last-child)::after { content: "·"; margin-left: 6px; color: var(--baseline); }
+  .stage-tables { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 20px 48px; }
+  .stage-head { margin: 0 0 4px; font-size: var(--fs-3); font-weight: 600; color: var(--ink); }
+  .stage-table { width: 100%; }
   .stage-table td, .stage-table th { font-variant-numeric: tabular-nums; }
+  .stage-often { color: var(--ink-2); font-size: var(--fs-2); white-space: nowrap; }
 
   .meter { height: 8px; border-radius: 999px; background: var(--track); overflow: hidden; }
   .meter > div { height: 100%; border-radius: 999px; background: var(--series-1); }
@@ -490,6 +508,8 @@
   .outcome-text { font-size: var(--fs-2); }
   .legend i { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
   .chart-note { font-size: var(--fs-2); color: var(--ink-2); margin: 0; max-width: 70ch; }
+  /* No one-word last lines in running text (where the browser supports it). */
+  p, li, dd, .chart-note, .hero-caption, .meta-line { text-wrap: pretty; }
   details.table-view { margin-top: 8px; font-size: var(--fs-2); color: var(--ink-2); }
   details.table-view summary {
     cursor: pointer; min-height: var(--target); padding: 7px 0; display: list-item;
@@ -621,13 +641,15 @@
         <dd>For a wildcard entry, the sync could not get the list of tags from the registry. Tags it already published stay in CVMFS, and the next run tries again.</dd>
         <dt>Wildcard entries (:*)</dt>
         <dd>A list entry ending in :* stands for every tag of that repository (a pattern such as :1.* stands for the tags that match it). When the sync reaches the entry it asks the registry for the tags and checks each one.</dd>
-        <dt>Manifest</dt>
+        <dt>Phases</dt>
+        <dd>Each image goes through up to four phases, always in this order: 1 Manifest, 2 Build, 3 Move, 4 Publish. An image that is already in CVMFS skips Build and Move; one that is unchanged stops after Manifest.</dd>
+        <dt>1 Manifest</dt>
         <dd>The first phase: fetching the image's manifest from the registry to see whether its content changed.</dd>
-        <dt>Build</dt>
+        <dt>2 Build</dt>
         <dd>Singularity builds an unpacked copy of the image. This is the slow phase, from minutes to hours for large images.</dd>
-        <dt>Move</dt>
+        <dt>3 Move</dt>
         <dd>Moving the finished build from the build directory into the CVMFS staging area. Only used when a separate build directory is configured.</dd>
-        <dt>Publish</dt>
+        <dt>4 Publish</dt>
         <dd>Running cvmfs_server publish, which makes the change visible in the CVMFS repository. The page shows its stages, such as processing changes, committing catalogs and garbage collection. Some stages print nothing for a long time; that alone does not mean the publish is stuck.</dd>
         <dt>Skipped</dt>
         <dd>A phase this image did not need, shown dashed and struck through. When CVMFS already has the content, often under another tag, the sync only updates the link: there is no build and no move.</dd>
@@ -856,7 +878,7 @@ function fmtBytes(n) {
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];
   let i = 0;
   while (n >= 1000 && i < units.length - 1) { n /= 1000; i++; }
-  return (i === 0 ? n : n.toFixed(n < 10 ? 1 : 0)) + ' ' + units[i];
+  return (i === 0 ? n : n.toFixed(n < 10 ? 1 : 0)) + '\u00a0' + units[i];   // no break between number and unit
 }
 
 function shortImage(img) {
@@ -1164,10 +1186,12 @@ function phaseStates(phase, ran, path) {
 
 function phaseSteps(phase, ran, path) {
   const states = phaseStates(phase, ran, path);
-  return h('ol', { class: 'steps', role: 'list', 'aria-label': 'Processing phases' },
-    PHASES.map((p, i) => h('li', { class: 'step' + (states[i] ? ' ' + states[i] : ''), 'aria-current': states[i] === 'now' ? 'step' : null },
-      h('i', { class: 'dot', 'aria-hidden': 'true' }), PHASE_LABEL[p],
-      states[i] === 'done' || states[i] === 'skipped' ? h('span', { class: 'sr-only', text: ' ' + states[i] }) : null)));
+  return h('ol', { class: 'steps', role: 'list', 'aria-label': 'Phases for this image, in order' },
+    PHASES.map((p, i) => h('li', { class: 'step' + (states[i] ? ' ' + states[i] : ''), 'aria-current': states[i] === 'now' ? 'step' : null,
+        title: states[i] === 'skipped' ? PHASE_LABEL[p] + ': not needed for this image' : null },
+      h('span', { class: 'step-n', 'aria-hidden': 'true', text: String(i + 1) }),
+      h('span', { class: 'step-l', text: PHASE_LABEL[p] }),
+      h('span', { class: 'sr-only', text: ', step ' + (i + 1) + ' of ' + PHASES.length + (states[i] === 'done' || states[i] === 'skipped' ? ', ' + states[i] : states[i] === 'now' ? ', in progress' : '') }))));
 }
 
 function stageLabel(name) {
@@ -1212,7 +1236,7 @@ function publishBlock(pub) {
     items ? h('div', { class: 'pub-items', text: items.text }) : null,
     quietFrom !== null ? liveFn(el => {
       const d = now() - quietFrom;
-      const text = d >= PUBLISH_QUIET_S ? 'No output for ' + fmtDur(d, true) + '. Some stages, such as garbage collection, print nothing for a long time.' : '';
+      const text = d >= PUBLISH_QUIET_S ? 'Quiet for a while. That alone is not a problem: garbage collection and some other stages print nothing for a long time.' : '';
       if (el.textContent !== text) el.textContent = text;
       el.hidden = !text;
     }, 'p', { class: 'pub-quiet' }) : null,
@@ -2257,20 +2281,25 @@ function rebuiltCard() {
 function publishTimeCard() {
   const data = snap.stats.publish_stages_7d;
   if (!data) return null;
-  const table = (caption, rows) => rows && rows.length ? h('table', { class: 'stage-table' },
-    h('caption', { class: 'small muted', style: 'text-align:left', text: caption }),
-    h('thead', null, h('tr', null, h('th', { scope: 'col', text: 'Stage' }), h('th', { scope: 'col', class: 'r', text: 'Typical' }),
-      h('th', { scope: 'col', class: 'r', text: 'Longest' }), h('th', { scope: 'col', class: 'r opt', text: 'Publishes' }))),
-    h('tbody', null, rows.map(r => h('tr', null,
-      h('td', { text: stageLabel(r.stage) }),
-      h('td', { class: 'r num nowrap', text: fmtDur(r.p50_s) }),
-      h('td', { class: 'r num nowrap', text: fmtDur(r.max_s) }),
-      h('td', { class: 'r num nowrap opt', text: fmtNum(r.n) }))))) : null;
+  // A stage that is not in every publish (garbage collection, removing old tags) says how often.
+  const table = (caption, rows) => {
+    if (!rows || !rows.length) return null;
+    const all = Math.max(...rows.map(r => r.n || 0));
+    return h('div', { class: 'stage-block' },
+      h('h4', { class: 'stage-head', text: caption + ' (' + fmtNum(all) + ')' }),
+      h('table', { class: 'stage-table' },
+        h('thead', null, h('tr', null, h('th', { scope: 'col', text: 'Stage' }), h('th', { scope: 'col', class: 'r', text: 'Typical' }),
+          h('th', { scope: 'col', class: 'r', text: 'Longest' }))),
+        h('tbody', null, rows.map(r => h('tr', null,
+          h('td', null, stageLabel(r.stage), r.n < all ? h('span', { class: 'stage-often', text: ' in ' + fmtNum(r.n) + ' of ' + fmtNum(all) }) : null),
+          h('td', { class: 'r num nowrap', text: fmtDur(r.p50_s) }),
+          h('td', { class: 'r num nowrap', text: fmtDur(r.max_s) }))))));
+  };
   const image = table('Publishing one image', data.image);
-  const cleanup = table('Publishing the cleanup at the end of a run', data.cleanup);
+  const cleanup = table('Publishing at the end of a run', data.cleanup);
   if (!image && !cleanup) return null;
   return histCard('publish-time', 'span-12', 'Publish time by stage', 'last 7 days',
-    h('div', { class: 'grid' }, image ? h('div', { class: 'span-6' }, image) : null, cleanup ? h('div', { class: 'span-6' }, cleanup) : null));
+    h('div', { class: 'stage-tables' }, image, cleanup));
 }
 
 function runsCard() {
