@@ -1161,7 +1161,7 @@ class CliTest(Base):
         with open(os.path.join(ROOT, 'status-s3-cors.json')) as fp:
             rules = json.load(fp)['CORSRules']
         self.assertTrue(any('GET' in r['AllowedMethods']
-                            and 'https://opensciencegrid.github.io' in r['AllowedOrigins'] for r in rules))
+                            and 'https://osg-htc.org' in r['AllowedOrigins'] for r in rules))
 
     def test_export_prunes_once_a_day(self):
         self.first_run()
