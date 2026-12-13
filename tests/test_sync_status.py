@@ -1,0 +1,632 @@
+"""
+Tests for status recording (sync_status.py), the cvmfs-sync-status CLI and
+exporter, and the recorder hooks in cvmfs-singularity-sync.
+
+    python3 -m unittest discover -s tests -v
+
+The sync integration test needs requests, furl and sqlitedict; the S3 test
+needs boto3 and moto.  Each is skipped when its dependencies are missing.
+"""
+
+import contextlib
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+import sync_status  # noqa: E402
+
+T0 = 1700000000.0
+HUB = 'registry.hub.docker.com'
+
+
+def load_script(name, filename):
+    loader = importlib.machinery.SourceFileLoader(name, os.path.join(ROOT, filename))
+    spec = importlib.util.spec_from_loader(name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+class Clock(object):
+    def __init__(self, t=T0):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+    def tick(self, seconds):
+        self.t += seconds
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='sync-status-test-')
+        self.db = os.path.join(self.tmp, 'status.sqlite')
+        self.clock = Clock()
+        self.logs = []
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def recorder(self, **kwargs):
+        args = dict(clock=self.clock, host='test-host', pid=1234, boot_id='boot', log=self.logs.append)
+        args.update(kwargs)
+        return sync_status.StatusRecorder(self.db, **args)
+
+    def image(self, rec, image, outcome, manifest=1.0, build=None, publish=None, attempts=1, error=None,
+              size=None):
+        """Replay one image the way the sync's retry loop drives the recorder."""
+        rec.image_start(image)
+        for attempt in range(1, attempts + 1):
+            rec.attempt(attempt)
+            rec.phase('manifest')
+            self.clock.tick(manifest)
+            rec.phase_done()
+            if outcome == 'failed' or attempt < attempts:
+                continue
+            rec.info(image_hash='sha256:%s' % image, compressed_bytes=size)
+            if build is not None:
+                rec.phase('build')
+                self.clock.tick(build)
+                rec.phase_done()
+            rec.note(outcome)
+            if publish is not None:
+                rec.phase('publish')
+                self.clock.tick(publish)
+                rec.phase_done()
+        rec.image_end(1 if outcome == 'failed' else 0, error if outcome == 'failed' else None)
+
+    def snapshot(self, **kwargs):
+        conn = sync_status.connect(self.db, readonly=True)
+        try:
+            kwargs.setdefault('now', self.clock())
+            kwargs.setdefault('check_liveness', False)
+            return sync_status.build_snapshot(conn, **kwargs)
+        finally:
+            conn.close()
+
+    def rows(self, sql, *params):
+        conn = sync_status.connect(self.db, readonly=True)
+        try:
+            return [dict(r) for r in conn.execute(sql, params)]
+        finally:
+            conn.close()
+
+    def first_run(self):
+        """Run 1: one build, one unchanged, one relink, one failure."""
+        rec = self.recorder()
+        rec.start_run('https://example.org/docker_images.txt',
+                      ['ubuntu:latest', 'org/tool:*', 'ghcr.io/org/app:v1'])
+        rec.entry(0)
+        self.image(rec, HUB + '/library/ubuntu:latest', 'built', build=100, publish=20, size=5000)
+        rec.entry(1)
+        rec.expanded(HUB + '/org/tool:*', ['1.0', '2.0'])
+        self.image(rec, HUB + '/org/tool:1.0', 'unchanged')
+        self.image(rec, HUB + '/org/tool:2.0', 'relinked', publish=5)
+        rec.entry(2)
+        self.image(rec, 'ghcr.io/org/app:v1', 'failed', attempts=3,
+                   error=RuntimeError('401 Unauthorized for url: https://ghcr.io/token?scope=x&token=SECRET'))
+        rec.run_phase('cleanup')
+        self.clock.tick(30)
+        rec.finish_run(1)
+        return rec
+
+
+class RecorderTest(Base):
+    def test_run_lifecycle_and_outcomes(self):
+        self.first_run()
+        run = self.rows("SELECT * FROM runs")[0]
+        self.assertEqual(run['state'], 'completed')
+        self.assertEqual(run['exit_code'], 1)
+        self.assertEqual((run['n_checked'], run['n_built'], run['n_relinked'], run['n_unchanged'], run['n_failed']),
+                         (4, 1, 1, 1, 1))
+        self.assertEqual(run['entries_total'], 3)
+        self.assertAlmostEqual(run['finished_at'] - run['cleanup_started_at'], 30)
+
+        images = {r['image']: r for r in self.rows("SELECT * FROM image_runs")}
+        built = images[HUB + '/library/ubuntu:latest']
+        self.assertEqual(built['outcome'], 'built')
+        self.assertEqual((built['manifest_s'], built['build_s'], built['publish_s']), (1.0, 100.0, 20.0))
+        self.assertEqual(built['compressed_bytes'], 5000)
+        self.assertAlmostEqual(built['finished_at'] - built['started_at'], 121.0)
+
+        unchanged = images[HUB + '/org/tool:1.0']
+        self.assertEqual(unchanged['outcome'], 'unchanged')
+        self.assertIsNone(unchanged['image_hash'])  # dropped to keep the database small
+
+        failed = images['ghcr.io/org/app:v1']
+        self.assertEqual((failed['outcome'], failed['attempts']), ('failed', 3))
+        self.assertAlmostEqual(failed['manifest_s'], 3.0)  # accumulated across attempts
+        self.assertNotIn('SECRET', failed['error'])
+        self.assertTrue(failed['error'].startswith('RuntimeError: 401 Unauthorized'))
+
+        entries = self.rows("SELECT * FROM run_entries ORDER BY idx")
+        self.assertEqual(entries[1]['n_tags'], 2)
+        self.assertIsNone(entries[1]['tags'])  # tag lists are dropped when the run ends
+        self.assertTrue(all(e['finished_at'] is not None for e in entries))
+        self.assertEqual(self.logs, [])
+
+    def test_snapshot_while_running(self):
+        self.first_run()
+        self.clock.tick(600)
+        rec = self.recorder()
+        rec.start_run('https://example.org/docker_images.txt',
+                      ['ubuntu:latest', 'org/tool:*', 'ghcr.io/org/app:v1'])
+        rec.entry(0)
+        rec.image_start(HUB + '/library/ubuntu:latest')
+        rec.attempt(1)
+        rec.phase('manifest')
+        self.clock.tick(1)
+        rec.phase_done()
+        rec.info(compressed_bytes=9000)
+        rec.phase('build')
+        self.clock.tick(50)
+
+        snap = self.snapshot()
+        sync = snap['sync']
+        self.assertEqual(sync['state'], 'running')
+        self.assertEqual(sync['run_id'], 2)
+        self.assertEqual(sync['source'], 'https://example.org/docker_images.txt')
+        self.assertEqual(sync['progress']['entry'], 1)
+        self.assertEqual(sync['progress']['entries_total'], 3)
+        cur = snap['current']
+        self.assertEqual(cur['image'], HUB + '/library/ubuntu:latest')
+        self.assertEqual(cur['phase'], 'build')
+        self.assertEqual(cur['compressed_bytes'], 9000)
+        self.assertEqual(cur['previous_build']['build_s'], 100.0)
+        self.assertEqual(cur['previous_build']['basis'], 'image')
+        self.assertFalse(cur['possibly_stuck'])
+        self.assertEqual(snap['next'][0], {'entry': 'org/tool:*', 'kind': 'wildcard', 'last_tag_count': 2})
+        self.assertEqual(snap['next'][1], {'entry': 'ghcr.io/org/app:v1', 'kind': 'entry'})
+        # ETA = remaining entries + cleanup from run 1, less nothing for entry 0 (already past it).
+        self.assertGreater(sync['eta_s'], 30)
+        self.assertEqual(snap['runs'][0]['state'], 'running')
+        json.dumps(snap)  # must be serialisable
+
+        self.clock.tick(3 * 3600)
+        self.assertTrue(self.snapshot()['current']['possibly_stuck'])
+
+    def test_wildcard_next_lists_remaining_tags(self):
+        rec = self.recorder()
+        rec.start_run('list', ['org/tool:*', 'debian:stable'])
+        rec.entry(0)
+        rec.expanded(HUB + '/org/tool:*', ['a', 'b', 'c'])
+        self.image(rec, HUB + '/org/tool:a', 'unchanged')
+        rec.image_start(HUB + '/org/tool:b')
+        snap = self.snapshot()
+        self.assertEqual((snap['current']['tag_index'], snap['current']['tag_count']), (2, 3))
+        self.assertEqual([n.get('image') or n.get('entry') for n in snap['next']],
+                         [HUB + '/org/tool:c', 'debian:stable'])
+
+    def test_next_summarises_long_tag_lists(self):
+        rec = self.recorder()
+        rec.start_run('list', ['org/tool:*', 'debian:stable'])
+        rec.entry(0)
+        rec.expanded(HUB + '/org/tool:*', ['t%d' % i for i in range(20)])
+        rec.image_start(HUB + '/org/tool:t0')
+        nxt = self.snapshot()['next']
+        self.assertEqual([n['kind'] for n in nxt], ['tag'] * 5 + ['more_tags', 'entry'])
+        self.assertEqual(nxt[5]['count'], 14)
+
+    def test_idle_snapshot_estimates_next_run(self):
+        self.first_run()
+        snap = self.snapshot(timer_interval=900)
+        self.assertEqual(snap['sync']['state'], 'idle')
+        self.assertEqual(snap['sync']['last_run']['state'], 'completed')
+        last = snap['runs'][0]
+        # The run took less than 15 minutes, so the next one starts 15 minutes after the last start.
+        self.assertEqual(snap['sync']['next_run_at'], sync_status._iso(T0 + 900))
+        self.assertIsNone(snap['current'])
+        self.assertEqual(last['built'], 1)
+
+    def test_killed_run_is_marked_aborted_by_next_run(self):
+        rec = self.recorder()
+        rec.start_run('list', ['ubuntu:latest'])
+        rec.entry(0)
+        rec.image_start(HUB + '/library/ubuntu:latest')
+        rec.phase('build')
+        self.clock.tick(100)
+        # The process dies; a new one starts later.
+        self.clock.tick(500)
+        self.recorder(pid=999).start_run('list', ['ubuntu:latest'])
+        runs = self.rows("SELECT * FROM runs ORDER BY run_id")
+        self.assertEqual([r['state'] for r in runs], ['aborted', 'running'])
+        self.assertAlmostEqual(runs[0]['finished_at'], T0)  # last known activity, not "now"
+        row = self.rows("SELECT * FROM image_runs")[0]
+        self.assertEqual(row['outcome'], 'aborted')
+
+    def test_dead_process_reported_as_aborted(self):
+        proc = subprocess.Popen([sys.executable, '-c', 'pass'])
+        proc.wait()
+        rec = self.recorder(host=socket.gethostname(), pid=proc.pid, boot_id=sync_status._read_boot_id())
+        rec.start_run('list', ['ubuntu:latest'])
+        snap = self.snapshot(check_liveness=True)
+        self.assertEqual(snap['sync']['state'], 'aborted')
+        self.assertEqual(snap['runs'][0]['state'], 'aborted')
+
+    def test_abnormal_end_is_recorded_as_error(self):
+        rec = self.recorder()
+        rec.start_run('list', ['ubuntu:latest'])
+        rec.entry(0)
+        rec.image_start(HUB + '/library/ubuntu:latest')
+        rec.finish_run(None)
+        run = self.rows("SELECT * FROM runs")[0]
+        self.assertEqual(run['state'], 'error')
+        self.assertEqual(self.rows("SELECT outcome FROM image_runs")[0]['outcome'], 'failed')
+
+    def test_unwritable_database_never_raises(self):
+        rec = sync_status.StatusRecorder('/nonexistent/dir/status.sqlite', clock=self.clock, log=self.logs.append)
+        self.assertIsNone(rec.start_run('list', ['ubuntu:latest']))
+        rec.entry(0)
+        rec.image_start('x')
+        rec.phase('build')
+        rec.image_end(0)
+        rec.finish_run(0)
+        self.assertEqual(len(self.logs), 1)
+
+    def test_errors_mid_run_never_raise_and_disable_recorder(self):
+        rec = self.recorder()
+        rec.start_run('list', ['ubuntu:latest'])
+        rec._conn.close()
+        for _ in range(sync_status.MAX_RECORDER_ERRORS + 5):
+            rec.entry(0)
+            rec.image_start('x')
+        self.assertTrue(rec._disabled)
+        self.assertEqual(len(self.logs), 2)  # first error, then "disabled"
+
+    def test_null_recorder(self):
+        rec = sync_status.NullRecorder()
+        rec.start_run('list', [])
+        rec.phase('build')
+        rec.note('built')
+        with rec.batch():
+            rec.finish_run(0)
+
+    def test_failing_streak_and_recovery(self):
+        entries = ['org/a:1', 'org/b:1']
+        for run, (a, b) in enumerate([('unchanged', 'failed'), ('failed', 'failed'), ('failed', 'unchanged')]):
+            rec = self.recorder()
+            rec.start_run('list', entries)
+            rec.entry(0)
+            self.image(rec, HUB + '/org/a:1', a, error='boom %d' % run)
+            rec.entry(1)
+            self.image(rec, HUB + '/org/b:1', b, error='bang')
+            rec.finish_run(1)
+            self.clock.tick(1000)
+        failing = self.snapshot()['failing']
+        self.assertEqual([f['image'] for f in failing], [HUB + '/org/a:1'])
+        self.assertEqual(failing[0]['consecutive_failures'], 2)
+        self.assertEqual(failing[0]['last_error'], 'boom 2')
+        self.assertIsNotNone(failing[0]['last_success_at'])
+
+    def test_tag_listing_failure_streak_resets(self):
+        glob = HUB + '/org/tool:*'
+        for listing_works in (False, True, False):
+            rec = self.recorder()
+            rec.start_run('list', ['org/tool:*'])
+            rec.entry(0)
+            if listing_works:
+                rec.expanded(glob, ['1.0'])
+                self.image(rec, HUB + '/org/tool:1.0', 'unchanged')
+            else:
+                rec.expand_failed(glob, 'ConnectionError: timed out')
+            rec.finish_run(0)
+            self.clock.tick(1000)
+        failing = self.snapshot()['failing']
+        self.assertEqual(len(failing), 1)
+        self.assertEqual((failing[0]['image'], failing[0]['outcome'], failing[0]['consecutive_failures']),
+                         (glob, 'expand_failed', 1))
+        self.assertNotIn('expanded', [r['outcome'] for r in self.snapshot()['recent']])
+
+    def test_new_entries_time_to_publish(self):
+        rec = self.recorder()
+        rec.start_run('list', ['ubuntu:latest'])
+        rec.entry(0)
+        self.image(rec, HUB + '/library/ubuntu:latest', 'unchanged')
+        rec.finish_run(0)
+        self.clock.tick(1000)
+        rec = self.recorder()
+        rec.start_run('list', ['ubuntu:latest', 'org/new:1'])
+        rec.entry(0)
+        self.image(rec, HUB + '/library/ubuntu:latest', 'unchanged')
+        rec.entry(1)
+        self.image(rec, HUB + '/org/new:1', 'built', build=60)
+        rec.finish_run(0)
+        new = self.snapshot()['stats']['new_entries']
+        self.assertEqual([n['entry'] for n in new], ['org/new:1'])  # ubuntu was there when tracking began
+        self.assertAlmostEqual(new[0]['time_to_publish_s'], 63, delta=1)
+
+    def test_prune_keeps_changes_and_latest_success(self):
+        self.first_run()
+        self.clock.tick(10 * 86400)
+        conn = sync_status.connect(self.db)
+        deleted = sync_status.prune(conn, now=self.clock())
+        conn.close()
+        self.assertEqual(deleted['unchanged'], 0)  # each remaining row is its image's latest result
+        self.assertEqual(len(self.rows("SELECT * FROM image_runs")), 5)  # 4 checks + wildcard marker
+        self.assertEqual(len(self.rows("SELECT * FROM run_entries")), 0)
+        self.assertEqual(len(self.rows("SELECT * FROM runs")), 1)
+
+        rec = self.recorder()
+        rec.start_run('list', ['org/tool:1.0'])
+        rec.entry(0)
+        self.image(rec, HUB + '/org/tool:1.0', 'unchanged')
+        rec.finish_run(0)
+        self.clock.tick(10 * 86400)
+        conn = sync_status.connect(self.db)
+        deleted = sync_status.prune(conn, now=self.clock())
+        conn.close()
+        self.assertEqual(deleted['unchanged'], 1)  # the older of the two unchanged rows
+
+    def test_window_stats(self):
+        self.first_run()
+        w = self.snapshot()['stats']['windows']['24h']
+        self.assertEqual((w['runs'], w['built'], w['relinked'], w['checks'], w['failing_images']), (1, 1, 1, 4, 1))
+        self.assertEqual(w['build_s']['p50'], 100)
+        daily = self.snapshot()['stats']['daily']
+        self.assertEqual(len(daily), 30)
+        self.assertEqual(daily[-1]['built'], 1)
+
+
+class HelperTest(unittest.TestCase):
+    def test_sanitize_error(self):
+        s = sync_status.sanitize_error
+        self.assertEqual(s(ValueError('bad\nsecond line')), 'ValueError: bad')
+        self.assertEqual(s('GET https://user:pw@host/x?token=abc failed'), 'GET https://host/x?... failed')
+        self.assertEqual(s('password=hunter2 rest'), 'password=<redacted> rest')
+        self.assertNotIn('abcdefghijklmnop', s('Authorization: Bearer abcdefghijklmnop'))
+        self.assertNotIn('abcdefghijklmnop', s('header Bearer abcdefghijklmnop'))
+        self.assertEqual(len(s('x' * 500)), 200)
+        self.assertIsNone(s(None))
+        self.assertEqual(s(KeyError()), 'KeyError')
+
+    def test_image_names(self):
+        self.assertEqual(sync_status.normalize_image('ubuntu'), HUB + '/library/ubuntu:latest')
+        self.assertEqual(sync_status.normalize_image('org/img:1'), HUB + '/org/img:1')
+        self.assertEqual(sync_status.normalize_image('ghcr.io/org/img'), 'ghcr.io/org/img:latest')
+        self.assertEqual(sync_status.short_image(HUB + '/library/ubuntu:latest'), 'ubuntu:latest')
+        self.assertEqual(sync_status.short_image('ghcr.io/org/img:1'), 'ghcr.io/org/img:1')
+
+    def test_manifest_size(self):
+        self.assertEqual(sync_status.manifest_size({'layers': [{'size': 3}, {'size': 4}]}), 7)
+        self.assertIsNone(sync_status.manifest_size({'manifests': []}))
+        self.assertIsNone(sync_status.manifest_size(None))
+
+
+class DashboardTest(unittest.TestCase):
+    def test_dashboard_script_parses(self):
+        node = shutil.which('node')
+        if not node:
+            self.skipTest('node not installed')
+        with open(os.path.join(ROOT, 'status', 'index.html')) as fp:
+            html = fp.read()
+        script = html[html.index('<script>') + len('<script>'):html.index('</script>')]
+        with tempfile.NamedTemporaryFile('w', suffix='.js', delete=False) as fp:
+            fp.write(script)
+        try:
+            result = subprocess.run([node, '--check', fp.name], capture_output=True, text=True)
+        finally:
+            os.unlink(fp.name)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_dashboard_never_uses_innerhtml(self):
+        with open(os.path.join(ROOT, 'status', 'index.html')) as fp:
+            self.assertNotIn('innerHTML', fp.read())
+
+
+class FakeHub(object):
+    """Stands in for dockerhub.DockerHub: serves manifests from a dict."""
+    manifests = {}
+
+    def __init__(self, url=None, namespace=None, repo=None, **kwargs):
+        self.registry = url.split('://', 1)[-1]
+
+    def manifest(self, user, repository, tag, head=False):
+        key = '%s/%s/%s:%s' % (self.registry, user, repository, tag)
+        if key not in self.manifests:
+            raise RuntimeError('404 Client Error: Not Found for url: https://%s/v2/%s/%s/manifests/%s'
+                               % (self.registry, user, repository, tag))
+        manifest = self.manifests[key]
+        if head:
+            return mock.Mock(headers={'docker-content-digest': 'sha256:' + json.dumps(manifest, sort_keys=True)})
+        return manifest
+
+
+class SyncIntegrationTest(Base):
+    """Drive the real cvmfs-singularity-sync with registry and singularity stubbed out."""
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import requests, furl, sqlitedict  # noqa: F401
+        except ImportError as exc:
+            raise unittest.SkipTest('sync dependencies missing: %s' % exc)
+        cls.sync = load_script('cvmfs_singularity_sync', 'cvmfs-singularity-sync')
+
+    def setUp(self):
+        super(SyncIntegrationTest, self).setUp()
+        self.rootfs = os.path.join(self.tmp, 'rootfs')
+        os.makedirs(self.rootfs)
+        self.listfile = os.path.join(self.tmp, 'docker_images.txt')
+        self.tags = {'org/tool': ['1.0', '2.0']}
+        FakeHub.manifests = {
+            HUB + '/library/ubuntu:latest': {'schemaVersion': 2, 'layers': [{'digest': 'sha256:u1', 'size': 100}]},
+            HUB + '/org/tool:1.0': {'schemaVersion': 2, 'layers': [{'digest': 'sha256:t1', 'size': 50}]},
+            # Same content as 1.0: published by linking to the existing image.
+            HUB + '/org/tool:2.0': {'schemaVersion': 2, 'layers': [{'digest': 'sha256:t1', 'size': 50}]},
+        }
+        with open(self.listfile, 'w') as fp:
+            fp.write('# test list\nubuntu:latest\n\norg/tool:*\norg/broken:1.0\n')
+
+    def fake_get_tags(self, namespace, repo, registry=None, auth=None):
+        key = '%s/%s' % (namespace, repo)
+        if key not in self.tags:
+            raise RuntimeError('tag listing failed')
+        return self.tags[key]
+
+    @staticmethod
+    def fake_singularity(cmd, env=None):
+        os.makedirs(cmd[-2])
+        return subprocess.CompletedProcess(cmd, 0)
+
+    def run_sync(self):
+        argv = ['cvmfs-singularity-sync', '--images-file', self.listfile, '--rootfs', self.rootfs,
+                '--status-db', self.db, '--no-token']
+        with mock.patch.object(sys, 'argv', argv), \
+                mock.patch.object(self.sync.dockerhub, 'DockerHub', FakeHub), \
+                mock.patch.object(self.sync, 'get_tags', self.fake_get_tags), \
+                mock.patch.object(self.sync.subprocess, 'run', self.fake_singularity), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return self.sync.run()
+
+    def outcomes(self, run_id):
+        return {r['image']: r['outcome'] for r in
+                self.rows("SELECT image, outcome FROM image_runs WHERE run_id = ? AND outcome != 'expanded'",
+                          run_id)}
+
+    def test_outcomes_across_runs(self):
+        self.assertEqual(self.run_sync(), 1)  # org/broken fails
+        self.assertEqual(self.outcomes(1), {
+            HUB + '/library/ubuntu:latest': 'built',
+            HUB + '/org/tool:1.0': 'built',
+            HUB + '/org/tool:2.0': 'relinked',
+            HUB + '/org/broken:1.0': 'failed',
+        })
+        broken = self.rows("SELECT * FROM image_runs WHERE image = ?", HUB + '/org/broken:1.0')[0]
+        self.assertEqual(broken['attempts'], 3)
+        self.assertIn('404 Client Error', broken['error'])
+        built = self.rows("SELECT * FROM image_runs WHERE image = ?", HUB + '/library/ubuntu:latest')[0]
+        self.assertEqual(built['compressed_bytes'], 100)
+        self.assertIsNotNone(built['build_s'])
+
+        self.run_sync()
+        self.assertEqual(set(self.outcomes(2).values()), {'unchanged', 'failed'})
+
+        FakeHub.manifests[HUB + '/library/ubuntu:latest'] = {
+            'schemaVersion': 2, 'layers': [{'digest': 'sha256:u2', 'size': 120}]}
+        del self.tags['org/tool']
+        self.run_sync()
+        outcomes = self.outcomes(3)
+        self.assertEqual(outcomes[HUB + '/library/ubuntu:latest'], 'built')
+        self.assertEqual(outcomes[HUB + '/org/tool:*'], 'expand_failed')
+
+        runs = self.rows("SELECT * FROM runs ORDER BY run_id")
+        self.assertEqual([r['state'] for r in runs], ['completed'] * 3)
+        self.assertTrue(all(r['cleanup_started_at'] for r in runs))
+        snap = self.snapshot(now=runs[-1]['finished_at'])
+        self.assertEqual(snap['failing'][0]['image'], HUB + '/org/broken:1.0')
+        self.assertEqual(snap['failing'][0]['consecutive_failures'], 3)
+
+    def test_without_status_db_nothing_is_written(self):
+        argv = ['cvmfs-singularity-sync', '--images-file', self.listfile, '--rootfs', self.rootfs, '--no-token']
+        with mock.patch.object(sys, 'argv', argv), \
+                mock.patch.object(self.sync.dockerhub, 'DockerHub', FakeHub), \
+                mock.patch.object(self.sync, 'get_tags', self.fake_get_tags), \
+                mock.patch.object(self.sync.subprocess, 'run', self.fake_singularity), \
+                mock.patch.object(self.sync, 'STATUS', sync_status.NullRecorder()), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.sync.run(), 1)
+        self.assertFalse(os.path.exists(self.db))
+
+
+class CliTest(Base):
+    @classmethod
+    def setUpClass(cls):
+        cls.cli = load_script('cvmfs_sync_status', 'cvmfs-sync-status')
+
+    def run_cli(self, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = self.cli.main(['--db', self.db, '--no-liveness'] + list(args))
+        return rc, out.getvalue()
+
+    def test_read_commands(self):
+        self.first_run()
+        rc, out = self.run_cli('show')
+        self.assertEqual(rc, 0)
+        self.assertIn('IDLE', out)
+        self.assertIn('ubuntu:latest', out)
+        rc, out = self.run_cli('json')
+        self.assertEqual(json.loads(out)['schema'], sync_status.SNAPSHOT_SCHEMA)
+        rc, out = self.run_cli('recent', '--all')
+        self.assertIn('unchanged', out)
+        rc, out = self.run_cli('runs')
+        self.assertIn('#1', out)
+        rc, out = self.run_cli('image', 'ubuntu')
+        self.assertIn('built', out)
+
+    def test_export_local_only(self):
+        self.first_run()
+        out = os.path.join(self.tmp, 'public')
+        rc, _ = self.run_cli('export', '--out', out, '--no-prune')
+        self.assertEqual(rc, 0)
+        with open(os.path.join(out, 'status.json')) as fp:
+            self.assertEqual(json.load(fp)['sync']['state'], 'idle')
+        self.assertTrue(os.path.exists(os.path.join(out, 'index.html')))
+
+    def test_export_to_s3(self):
+        try:
+            import boto3
+            from moto import mock_aws
+        except ImportError as exc:
+            self.skipTest('boto3/moto missing: %s' % exc)
+        self.first_run()
+        out = os.path.join(self.tmp, 'public')
+        env = {'AWS_ACCESS_KEY_ID': 'test', 'AWS_SECRET_ACCESS_KEY': 'test', 'AWS_DEFAULT_REGION': 'us-east-1'}
+        with mock.patch.dict(os.environ, env), mock_aws():
+            s3 = boto3.client('s3', region_name='us-east-1')
+            s3.create_bucket(Bucket='status')
+            rc, _ = self.run_cli('export', '--out', out, '--s3-bucket', 'status', '--s3-prefix', '/sync/',
+                                 '--no-prune')
+            self.assertEqual(rc, 0)
+            obj = s3.get_object(Bucket='status', Key='sync/status.json')
+            self.assertEqual(obj['ContentType'], 'application/json')
+            self.assertEqual(obj['CacheControl'], 'no-cache, max-age=0')
+            self.assertEqual(json.loads(obj['Body'].read())['schema'], sync_status.SNAPSHOT_SCHEMA)
+            index = s3.get_object(Bucket='status', Key='sync/index.html')
+            self.assertTrue(index['ContentType'].startswith('text/html'))
+
+            # The dashboard is only re-uploaded when it changes.
+            s3.delete_object(Bucket='status', Key='sync/index.html')
+            self.run_cli('export', '--out', out, '--s3-bucket', 'status', '--s3-prefix', 'sync', '--no-prune')
+            keys = [o['Key'] for o in s3.list_objects_v2(Bucket='status')['Contents']]
+            self.assertEqual(keys, ['sync/status.json'])
+
+    def test_export_reports_s3_failure(self):
+        try:
+            import boto3  # noqa: F401
+            from moto import mock_aws
+        except ImportError as exc:
+            self.skipTest('boto3/moto missing: %s' % exc)
+        self.first_run()
+        out = os.path.join(self.tmp, 'public')
+        env = {'AWS_ACCESS_KEY_ID': 'test', 'AWS_SECRET_ACCESS_KEY': 'test', 'AWS_DEFAULT_REGION': 'us-east-1'}
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, env), mock_aws(), contextlib.redirect_stderr(err):
+            rc, _ = self.run_cli('export', '--out', out, '--s3-bucket', 'no-such-bucket', '--no-prune')
+        self.assertEqual(rc, 1)
+        self.assertIn('S3 upload', err.getvalue())
+        self.assertTrue(os.path.exists(os.path.join(out, 'status.json')))  # local copy still written
+
+    def test_export_prunes_once_a_day(self):
+        self.first_run()
+        out = os.path.join(self.tmp, 'public')
+        rc, text = self.run_cli('export', '--out', out)
+        self.assertIn('Pruned', text)
+        rc, text = self.run_cli('export', '--out', out)
+        self.assertNotIn('Pruned', text)
+
+
+if __name__ == '__main__':
+    unittest.main()

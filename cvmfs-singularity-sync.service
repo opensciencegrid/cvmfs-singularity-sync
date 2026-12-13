@@ -5,11 +5,13 @@ After=network.target cvmfs-singularity.opensciencegrid.org.mount
 Wants=network.target cvmfs-singularity.opensciencegrid.org.mount
 
 [Service]
-ExecStart=/home/cse496/bbockelm/cvmfs-singularity-sync/cvmfs-singularity-sync --images-url https://raw.githubusercontent.com/opensciencegrid/cvmfs-singularity-sync/master/docker_images.txt
+ExecStart=/home/cse496/bbockelm/cvmfs-singularity-sync/cvmfs-singularity-sync --images-url https://raw.githubusercontent.com/opensciencegrid/cvmfs-singularity-sync/master/docker_images.txt --status-db /var/lib/cvmfs-singularity-sync/status.sqlite
 WorkingDirectory=/home/cse496/bbockelm/cvmfs-singularity-sync
 #RestartSec=15min
 #Restart=always
 User=bbockelm
+# Holds the status database read by cvmfs-sync-status (see docs/status-interface-design.md).
+StateDirectory=cvmfs-singularity-sync
 Nice=19
 LimitNOFILE=65536
 

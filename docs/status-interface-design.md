@@ -1,6 +1,6 @@
-# Design: read-only status interface for cvmfs-singularity-sync
+# Read-only status interface for cvmfs-singularity-sync
 
-Status: proposal, not implemented.
+Status: implemented (recorder, CLI, S3 exporter, dashboard). Prometheus metrics are a possible follow-up.
 
 ## 1. Goals
 
@@ -8,30 +8,25 @@ Give operators and image maintainers a read-only view of what the sync is doing:
 
 | Question | Answered by |
 |---|---|
-| What image is it working on right now? | `current` block: image, source list entry, phase (manifest / build / move / publish), attempt |
-| How long has the current image been running? | `current.started_at` and `current.phase_started_at`, with elapsed time computed live in the viewer |
-| What is next? | `next` list: remaining tags of the current wildcard, then the following list entries |
-| What were the last several images? | `recent` (every tag checked) and `recent_changes` (only built, re-linked or failed) |
-| How long did previous images take? | Per-image duration, broken down by phase, plus "last build of this image took X" |
-| Summary statistics | Per-run counts, rolling 24 h / 7 d / 30 d stats, slowest builds, images that keep failing, time to publish for new entries |
+| What image is it working on right now? | `current`: image, source list entry, phase (manifest / build / move / publish), attempt |
+| How long has the current image been running? | `current.started_at` and `current.phase_started_at`; elapsed time is computed live in the viewer |
+| What is next? | `next`: remaining tags of the current wildcard, then the following list entries |
+| What were the last several images? | `recent` (every check) and `recent_changes` (only images built or linked into CVMFS) |
+| How long did previous images take? | Per-image duration with a per-phase breakdown, plus "last build of this image took X" |
+| Summary statistics | Per-run counts, 24 h / 7 d / 30 d windows, daily series, slowest builds, failing images, time to publish for new entries |
 
 ### Constraints
 
-1. The sync runs on an internal node. **No inbound network service is required** on that node.
+1. The sync runs on an internal node. **No inbound network service** runs on that node.
 2. Status reporting must never slow down or break the sync. It is best effort.
 3. Read-only by construction: no viewer can change anything.
-4. Small footprint: Python stdlib (`sqlite3`, `json`) plus what the repo already uses. No web framework.
-
-### Non-goals
-
-- Controlling the sync (pause, skip, retry) from the interface.
-- Streaming `singularity build` output.
+4. Small footprint: the sync side uses only the Python standard library. The exporter adds `boto3`.
 
 ## 2. Key design decisions
 
-1. **Separate recording from presenting.** The sync writes structured events to a local SQLite database. Every viewer reads from that database or from snapshots of it. The sync never talks to the network for status purposes.
-2. **One snapshot contract, several transports.** A small exporter turns the database into `status.json`. The same file feeds the on-node CLI, a static web dashboard, and optional metrics. Choosing where to publish it is a deployment decision, not a code change.
-3. **Push, don't serve.** The exporter pushes `status.json` outbound (HTTPS or SSH) to a host that already serves static files. The internal node opens no ports. A side benefit: if the sync node goes down, the last known state stays visible and is marked stale, which is exactly when you want visibility.
+1. **Separate recording from presenting.** The sync writes structured events to a local SQLite database. Every viewer reads that database or a snapshot of it. The sync never talks to the network for status.
+2. **One snapshot contract.** `status.json` feeds the static dashboard and `cvmfs-sync-status json`; the CLI's other views read the same database.
+3. **Push, don't serve.** A separate exporter uploads `status.json` and the dashboard to an S3 bucket every minute. The internal node opens no ports. If the node goes down, the last known state stays visible and the page flags it as stale.
 
 ## 3. Architecture
 
@@ -39,380 +34,283 @@ Give operators and image maintainers a read-only view of what the sync is doing:
 flowchart LR
   subgraph node["Internal sync node (no inbound ports)"]
     sync["cvmfs-singularity-sync<br/>systemd timer, 15 min"] -- "best-effort writes" --> db[("status.sqlite<br/>WAL mode")]
-    db -- "read-only" --> cli["cvmfs-sync-status CLI<br/>for SSH users"]
-    db -- "read-only" --> exp["status exporter<br/>systemd timer, 60 s"]
-    exp --> snap["status.json"]
-    exp -. optional .-> prom["node_exporter<br/>textfile metrics"]
+    db -- "read-only" --> cli["cvmfs-sync-status<br/>CLI for SSH users"]
+    db -- "read-only" --> exp["cvmfs-sync-status export<br/>systemd timer, 1 min"]
   end
-  snap -- "outbound push only" --> host[("Static host<br/>S3 bucket or web server")]
-  host --> dash["Static dashboard<br/>index.html + JS"]
+  exp -- "HTTPS PUT only" --> s3[("S3 bucket<br/>status.json + index.html")]
+  s3 --> dash["Static dashboard<br/>in the browser"]
   dash --> viewers(("Anyone, read-only"))
-  prom -. optional .-> graf["Prometheus / Grafana<br/>alerts"]
 ```
 
-Components:
+| File | Role |
+|---|---|
+| `sync_status.py` | Schema, `StatusRecorder` (write side), `build_snapshot()` (read side), `prune()`. Standard library only. |
+| `cvmfs-singularity-sync` | Calls the recorder at each step when `--status-db` is given. |
+| `cvmfs-sync-status` | CLI: `show`, `recent`, `runs`, `image`, `json`, and `export` (writes `status.json`, uploads to S3, prunes daily). |
+| `status/index.html` | The dashboard: one static file, vanilla JS, no build step. |
+| `status/demo_data.py` | Generates a realistic database from simulated runs, for development and demos. |
+| `cvmfs-singularity-sync-status.{service,timer}`, `status-s3.env.example` | Deployment. |
+| `tests/test_sync_status.py` | Unit tests, an integration test that drives the real sync with stubbed registry and singularity, and S3 tests against moto. |
 
-| Component | Runs where | Writes | Reads | New code |
-|---|---|---|---|---|
-| Recorder (`sync_status.py`, imported by the sync) | Inside the sync process | `status.sqlite` | nothing | ~200 lines |
-| CLI (`cvmfs-sync-status`) | Sync node, by SSH users | nothing | `status.sqlite` (`mode=ro`) | ~200 lines |
-| Exporter (`cvmfs-sync-status export`) | Sync node, own systemd timer | `status.json`, optional `.prom` | `status.sqlite` (`mode=ro`) | ~250 lines |
-| Dashboard (`status/index.html`) | Viewer's browser | nothing | `status.json` | one static file, vanilla JS |
-
-The sync and the exporter only meet through SQLite. That keeps push credentials out of the sync process, lets the exporter keep reporting when the sync is wedged or dead, and means a slow or failing push can never delay a build.
+The sync and the exporter only meet through SQLite. That keeps S3 credentials out of the sync process, lets the exporter keep reporting when the sync is wedged or dead, and means a slow upload can never delay a build.
 
 ## 4. Recording (inside the sync)
 
 ### 4.1 Recorder API
 
-A new module `sync_status.py` exposes a recorder held in a module global, the same pattern the script already uses for `DOCKER_CREDS` and `_in_txn`, so function signatures don't change.
-
 ```python
-class StatusRecorder:
-    def start_run(self, source, entries, dry_run): ...   # entries = ordered, comment-stripped list
-    def entry(self, idx, entry): ...                     # a list entry is starting
-    def expanded(self, idx, tags): ...                   # wildcard expanded to these tags
-    def expand_failed(self, idx, error): ...
-    def image_start(self, image, idx): ...
-    def attempt(self, n): ...                            # retry counter
-    def phase(self, name, **info): ...                   # manifest | build | move | publish
-    def phase_done(self, name, seconds, rc=None): ...
-    def image_end(self, outcome, error=None): ...        # see 4.3
-    def run_phase(self, name): ...                       # images | cleanup
-    def finish_run(self, exit_code): ...
-
-class NullRecorder:  # same methods, all no-ops
+rec = sync_status.StatusRecorder(path)
+rec.start_run(source, entries, dry_run)   # entries: comment-stripped list, in order
+rec.entry(idx)                            # list entry idx starts
+rec.expanded(glob_image, tags)            # wildcard listed its tags
+rec.expand_failed(glob_image, error)
+rec.image_start(image)
+rec.attempt(n)                            # retry counter (1..3)
+rec.phase(name) / rec.phase_done()        # manifest | build | move | publish
+rec.info(image_hash=..., compressed_bytes=...)
+rec.note(outcome)                         # unchanged | relinked | built, set where CVMFS changes
+rec.image_end(retval, error)              # non-zero retval means failed
+rec.run_phase('cleanup')
+rec.finish_run(exit_code)                 # None means it ended abnormally
 ```
 
-Rules for the recorder:
+The sync holds the recorder in a module global (`STATUS`), the same pattern it uses for `DOCKER_CREDS` and `_in_txn`, so no function signatures changed. Without `--status-db` it is a `NullRecorder` whose methods do nothing; the GitHub Actions dry run is unaffected.
 
-- **Opt-in.** Enabled only when `--status-db PATH` is passed. The GitHub Actions dry run and manual runs are unaffected.
-- **Never raises.** Every method catches all exceptions, logs the first one per run, and carries on. After repeated failures it disables itself for the rest of the run.
-- **Never blocks for long.** SQLite `busy_timeout` of about 2 s, `journal_mode=WAL` (readers never block the writer), `synchronous=NORMAL`. Each image costs a handful of single-row writes.
-- **Times.** Wall-clock UTC epoch for start times; `time.monotonic()` for durations, as `e3e7a0a` already does.
+Rules:
 
-### 4.2 Hook points in `cvmfs-singularity-sync`
+- **Never raises.** Every method catches all exceptions, logs the first one, and after 20 errors disables itself for the rest of the run. An unwritable database path just means no status.
+- **Never blocks for long.** SQLite busy timeout of 2 s, WAL mode (readers never block the writer), `synchronous=NORMAL`, a handful of single-row writes per image.
+- **Durations** are differences of wall-clock time, so `started_at + duration = finished_at` holds in the data.
 
-| Location | Hook |
+### 4.2 Hook points
+
+| Where | Hook |
 |---|---|
-| `main()` after the list is loaded (around line 165) | `start_run(source, entries, dry_run)`. Wrap the rest of `main()` in `try/finally` so `finish_run()` runs on normal return, on exceptions, and on the `sys.exit(1)` in the move failure path (line 515). |
-| Top of the list loop (line 166) | `entry(idx, entry)` |
-| Wildcard expansion (lines 173 to 192) | `expanded(idx, tags)` on success, `expand_failed(idx, error)` in the `except` branch |
-| Per-tag loop and retries (lines 195 to 225) | `image_start(image, idx)` before the retry loop, `attempt(i + 1)` per try, `image_end(...)` after it |
-| `publish_image()`: `get_manifest` (line 402) | `phase('manifest')`. Also record compressed size (sum of `layers[].size` in a schema 2 manifest), which is free since the manifest is already fetched and is useful for build time estimates. |
-| `publish_image()`: staged branch (lines 431 to 439) | Decide `unchanged` versus `relinked`. Needs `make_final_symlink()` (line 295) to return whether it changed the link, instead of only printing "Image is already latest revision." |
-| `publish_image()`: `singularity build` (lines 477 to 489) | `phase('build')` / `phase_done('build', seconds, rc)`, reusing the existing timing |
-| `publish_image()`: move from `--build-dir` (lines 506 to 515) | `phase('move')` / `phase_done(...)` |
-| `publish_txn()` (lines 284 to 291) | `phase('publish')` / `phase_done('publish', seconds, rc)` |
-| Cleanup (lines 231 to 236) | `run_phase('cleanup')`. Optionally have `cleanup.py` return counts of removed links and images. |
+| `main()` after loading the list | `start_run()` |
+| List loop | `entry(idx)`; `expanded()` or `expand_failed()` for wildcards |
+| Per-tag retry loop | `image_start()`, `attempt()` per try, `image_end(retval, last_error)` |
+| `publish_image()` | `phase('manifest')` around `get_manifest`; `info()` with the layer hash and compressed size (summed from the manifest, which is already fetched); `phase('build')` around `singularity build`; `phase('move')` around the move from `--build-dir` |
+| `make_final_symlink()` | `note('unchanged')` when the link is already right, `note('relinked')` after creating or replacing it |
+| End of the build path | `note('built')` |
+| `publish_txn()` | `phase('publish')` around `cvmfs_server publish` |
+| Before cleanup | `run_phase('cleanup')` |
+| `run()` wrapper around `main()` | `finish_run(rc)` in a `finally`, so the `sys.exit(1)` after a failed move is recorded as an error |
 
-Existing `print()` output stays as is, so journald logs keep working.
+Existing `print()` output is unchanged.
 
-### 4.3 Outcome taxonomy
+### 4.3 Outcomes and run states
 
 | Outcome | Meaning |
 |---|---|
-| `unchanged` | Manifest hash already staged and the tag symlink already correct. No transaction. This is most checks. |
-| `relinked` | Content already staged (for example under another tag) but the symlink changed. Published. |
+| `unchanged` | Content already staged and the tag symlink already correct. No transaction. Most checks. |
+| `relinked` (shown as "Linked") | Content already staged (often under another tag) but the symlink was created or changed. Published. |
 | `built` | New sandbox built and published. |
-| `failed` | All 3 attempts failed or a non-zero return code. |
-| `expand_failed` | Wildcard tag listing failed; existing tags were kept. |
-| `verified` | Dry run only. |
+| `failed` | All 3 attempts failed, or a non-zero return code. |
+| `expand_failed` | Listing a wildcard's tags failed; existing tags were kept. |
+| `expanded` | Marker row: the wildcard's tags were listed. Ends an `expand_failed` streak; not shown in lists. |
+| `verified` | Dry run. |
+| `aborted` | The run was killed while on this image. |
 
-### 4.4 Database schema
+Run states are `running`, `completed`, `error` (an exception escaped `main()`) and `aborted` (the process died). A run with failed images is still `completed`: the sync exits non-zero whenever any image fails, and a handful always do, so the exit code alone is not a useful health signal. The dashboard shows "Completed with failures" instead.
 
-Location: `/var/lib/cvmfs-singularity-sync/status.sqlite`, created through systemd `StateDirectory=cvmfs-singularity-sync`. It is kept separate from the `--sqlite-cache` manifest cache, which has a different lifecycle and stores pickled values.
+### 4.4 Schema
 
-```sql
-CREATE TABLE runs (
-  run_id        INTEGER PRIMARY KEY,
-  started_at    REAL NOT NULL,
-  finished_at   REAL,
-  state         TEXT NOT NULL,   -- running | succeeded | failed | aborted
-  exit_code     INTEGER,
-  phase         TEXT,            -- images | cleanup
-  host          TEXT,
-  pid           INTEGER,
-  boot_id       TEXT,            -- /proc/sys/kernel/random/boot_id, for liveness checks
-  source        TEXT,            -- images URL or file path
-  source_sha256 TEXT,            -- hash of the list as downloaded
-  dry_run       INTEGER,
-  entries_total INTEGER
-);
+See `SCHEMA` in `sync_status.py`. Tables:
 
-CREATE TABLE run_entries (       -- the ordered queue, for "what is next"
-  run_id   INTEGER,
-  idx      INTEGER,
-  entry    TEXT,                 -- as written in docker_images.txt
-  n_tags   INTEGER,              -- filled in when expanded (1 for non-wildcards)
-  tags     TEXT,                 -- JSON list of expanded tags (wildcards only)
-  started_at REAL,
-  finished_at REAL,
-  PRIMARY KEY (run_id, idx)
-);
+- `runs`: one row per run, with per-run counters copied in at the end so they survive pruning.
+- `run_entries`: the ordered list for each run, with per-entry start and finish times. The expanded tag list is kept only while the run is active.
+- `image_runs`: one row per tag checked, with phase durations, attempts, outcome and a sanitised error.
+- `entry_first_seen`: when each list entry first appeared and was first available, for "time to publish". Entries present when tracking began are marked as baseline and excluded.
 
-CREATE TABLE image_runs (        -- one row per tag checked in a run
-  id              INTEGER PRIMARY KEY,
-  run_id          INTEGER NOT NULL,
-  entry_idx       INTEGER,
-  image           TEXT NOT NULL, -- registry/namespace/repo:tag
-  started_at      REAL NOT NULL,
-  finished_at     REAL,
-  phase           TEXT,          -- current phase while running
-  phase_started_at REAL,
-  attempts        INTEGER,
-  outcome         TEXT,
-  manifest_s      REAL,
-  build_s         REAL,
-  move_s          REAL,
-  publish_s       REAL,
-  compressed_bytes INTEGER,
-  image_hash      TEXT,
-  error           TEXT           -- first line only, truncated, scrubbed
-);
-CREATE INDEX image_runs_image   ON image_runs(image, finished_at);
-CREATE INDEX image_runs_outcome ON image_runs(outcome, finished_at);
+The database lives at `/var/lib/cvmfs-singularity-sync/status.sqlite` (systemd `StateDirectory=`), separate from the `--sqlite-cache` manifest cache.
 
-CREATE TABLE entry_first_seen (  -- for "time to publish" of newly added entries
-  entry           TEXT PRIMARY KEY,
-  first_seen_at   REAL,
-  first_published_at REAL
-);
-```
+### 4.5 Retention and size
 
-"Current image" needs no separate table: it is the row in `image_runs` with `finished_at IS NULL` for the running run.
+Nearly every row is an `unchanged` check, so:
 
-### 4.5 Retention
+- `unchanged`, `verified`, `aborted` and `expanded` rows are kept for 3 days, except the most recent success of every image, which is always kept so failure streaks can find their start.
+- `built`, `relinked`, `failed` and `expand_failed` rows are kept for a year.
+- `run_entries` are kept for 3 days (the ETA only needs the previous run).
+- `runs` are kept forever.
+- Image hash and size are dropped from `unchanged` rows.
 
-Every run writes one row per expanded tag, and nearly all are `unchanged`. To keep the database small:
+The exporter prunes once a day. In the 30-day demo (about 950 runs and 1,300 checks per run) the database settles at about 45 MB.
 
-- Keep `unchanged` rows for 14 days (enough for "recent" and run-to-run ETA).
-- Keep `built`, `relinked`, `failed`, `expand_failed` rows for a year.
-- Keep `runs` forever (one row per run).
-- Prune once a day from the exporter, not from the sync.
+### 4.6 Crashes
 
-### 4.6 Crash and kill handling
-
-- `start_run()` marks any older run still in state `running` as `aborted`.
-- The exporter checks liveness: if the latest run is `running` but its `pid` is gone, or `boot_id` differs from the current boot, it reports `aborted (process gone)` instead of showing a phantom "current image" forever.
-- A run killed by `systemctl stop` lands in the `finally` block where possible. `SIGKILL` and OOM are covered by the liveness check.
+- `start_run()` marks any run still `running` as `aborted`, with its end time set to its last recorded activity, and marks its open image `aborted`.
+- The exporter checks liveness: if the latest run is `running` on this host but its PID is gone, belongs to another program, or the machine has rebooted (boot ID changed), it reports `aborted` rather than a phantom current image.
 
 ## 5. The snapshot: `status.json`
 
-This is the only public contract. Every viewer consumes it, and only fields listed here are ever published.
+Produced by `build_snapshot()`; about 25 KB. Only these fields are published. Abridged:
 
 ```json
 {
   "schema": 1,
   "generated_at": "2026-12-13T15:04:05Z",
+  "repository": "singularity.opensciencegrid.org",
+  "timer_interval_s": 900,
   "sync": {
     "state": "running",
-    "run_id": 1234,
-    "run_started_at": "2026-12-13T14:10:22Z",
-    "phase": "images",
-    "progress": {
-      "entry": 412, "entries_total": 588,
-      "checked": 2211, "built": 3, "relinked": 1, "unchanged": 2201, "failed": 6
-    },
-    "eta_s": 1540,
-    "next_run_at": null
+    "run_id": 958, "run_started_at": "...", "source": "https://raw.githubusercontent.com/.../docker_images.txt",
+    "progress": {"entry": 452, "entries_total": 588, "checked": 1292, "built": 5, "relinked": 1,
+                 "unchanged": 1280, "failed": 7},
+    "eta_s": 611, "eta_basis_run_id": 957,
+    "last_completed_run_finished_at": "..."
   },
   "current": {
-    "image": "registry.hub.docker.com/pytorch/pytorch:2.4.0-cuda12.1-cudnn9-devel",
-    "entry": "pytorch/pytorch:*",
-    "tag_index": 13, "tag_count": 37,
-    "started_at": "2026-12-13T14:45:43Z",
-    "phase": "build",
-    "phase_started_at": "2026-12-13T14:45:51Z",
-    "attempt": 1,
-    "compressed_bytes": 9123456789,
-    "previous_build_s": 1865,
-    "possibly_stuck": false
+    "activity": "images", "entry": "valetov/beam_track:*", "entry_index": 452,
+    "image": "registry.hub.docker.com/valetov/beam_track:1.2-py3.10",
+    "started_at": "...", "phase": "build", "phase_started_at": "...",
+    "attempt": 1, "max_attempts": 3, "compressed_bytes": 9123456789,
+    "tag_index": 3, "tag_count": 13,
+    "previous_build": {"build_s": 1865.0, "total_s": 1990.2, "finished_at": "...", "basis": "image"},
+    "possibly_stuck": false, "stuck_threshold_s": 7200
   },
   "next": [
-    {"image": "pytorch/pytorch:2.4.0-cuda12.4-cudnn9-runtime", "kind": "tag"},
-    {"entry": "rocker/r-ver:latest", "kind": "entry"},
-    {"entry": "gromacs/gromacs:*", "kind": "wildcard", "last_tag_count": 52}
+    {"image": "registry.hub.docker.com/valetov/beam_track:1.3-py3.10", "kind": "tag", "entry": "valetov/beam_track:*"},
+    {"kind": "more_tags", "count": 6, "entry": "valetov/beam_track:*"},
+    {"entry": "gromacs/gromacs:*", "kind": "wildcard", "last_tag_count": 52},
+    {"entry": "rocker/r-ver:latest", "kind": "entry"}
   ],
-  "recent": [
-    {"image": "...", "outcome": "unchanged", "finished_at": "...", "duration_s": 1.2}
-  ],
-  "recent_changes": [
-    {"image": "...", "outcome": "built", "finished_at": "...", "duration_s": 1912.4,
-     "build_s": 1801.0, "publish_s": 96.3, "attempts": 1, "compressed_bytes": 8012345678}
-  ],
-  "runs": [
-    {"run_id": 1233, "started_at": "...", "duration_s": 5321, "state": "succeeded",
-     "checked": 3402, "built": 2, "relinked": 0, "failed": 7}
-  ],
+  "next_remaining_entries": 136,
+  "recent": [{"image": "...", "outcome": "unchanged", "started_at": "...", "finished_at": "...",
+              "duration_s": 0.8, "attempts": 1}],
+  "recent_changes": [{"image": "...", "outcome": "built", "duration_s": 441.3, "manifest_s": 0.5,
+                      "build_s": 380.2, "move_s": 7.9, "publish_s": 52.4, "compressed_bytes": 2100000000}],
+  "failing": [{"image": "...", "outcome": "failed", "consecutive_failures": 12, "failing_since": "...",
+               "last_success_at": "...", "last_failed_at": "...", "last_error": "HTTPError: 404 Client Error: ..."}],
+  "runs": [{"run_id": 957, "state": "completed", "started_at": "...", "finished_at": "...", "duration_s": 2412,
+            "exit_code": 1, "checked": 1301, "unchanged": 1290, "built": 2, "relinked": 1, "failed": 8}],
   "stats": {
-    "windows": {
-      "24h": {"runs": 9, "run_duration_s": {"p50": 5100, "max": 7800},
-              "built": 14, "build_s": {"p50": 420, "p90": 1700, "max": 2950},
-              "publish_s": {"p50": 60, "p90": 140},
-              "failed_checks": 63, "failing_images": 7},
-      "7d": {},
-      "30d": {}
-    },
-    "slowest_builds_7d": [{"image": "...", "build_s": 2950}],
-    "persistently_failing": [{"image": "...", "failed_runs": 12, "last_error": "manifest unknown"}],
-    "most_rebuilt_30d": [{"image": "...", "builds": 22}],
-    "new_entries": [{"entry": "...", "first_seen_at": "...", "first_published_at": "...", "time_to_publish_s": 2710}],
-    "last_successful_run_finished_at": "2026-12-13T14:09:58Z"
+    "windows": {"24h": {"runs": 30, "runs_interrupted": 0, "run_duration_s": {"p50": 2412, "max": 3010},
+                        "checks": 39000, "built": 65, "relinked": 12,
+                        "build_s": {"p50": 295, "p90": 889, "max": 1865},
+                        "publish_s": {"p50": 41, "p90": 120}, "built_bytes": 120000000000,
+                        "failed_checks": 240, "failing_images": 8},
+                "7d": {}, "30d": {}},
+    "slowest_builds_7d": [{"image": "...", "build_s": 1865, "finished_at": "...", "compressed_bytes": 9100000000}],
+    "most_rebuilt_30d": [{"image": "...", "builds": 6}],
+    "new_entries": [{"entry": "...", "first_seen_at": "...", "first_published_at": "...", "time_to_publish_s": 1450}],
+    "daily": [{"date": "2026-12-13", "built": 41, "relinked": 7, "runs": 19, "run_p50_s": 2398}]
   }
 }
 ```
 
-Field notes:
+Notes:
 
-- **Elapsed times are not stored.** The snapshot carries start times; viewers compute "running for 18 m 22 s" against their own clock, so it ticks live between snapshot refreshes.
-- **`state`** is one of `running`, `cleanup`, `idle`, `aborted`, or `stalled` (exporter cannot read the database or the run looks stuck).
-- **`next`** comes from `run_entries`: the remaining tags of the current wildcard, then the following entries. Upcoming wildcards show the tag count from the previous run because they are expanded lazily.
-- **`eta_s`**: sum of the previous completed run's durations for the entries still ahead. This works well because unchanged checks are very consistent between runs. Builds can't be predicted until their manifests are checked, so the ETA is labelled as "excluding new builds".
-- **`previous_build_s`**: last successful build time of the same image, or failing that, the same repository. Gives a sense of whether a long build is normal.
-- **`possibly_stuck`**: current phase has run longer than `max(3 x previous_build_s, 2 h)`.
-- **`next_run_at`**: when idle, from the systemd timer (`systemctl list-timers`), or estimated as last start plus 15 minutes.
-- **`recent`** is capped (for example 25 entries) and is mostly `unchanged`; `recent_changes` is the more useful list for humans.
-- **Size** stays well under 100 KB. If history grows, split into `status.json` (every minute) and `history.json` (once per run).
-
-### Sanitising
-
-Image names are already public (`docker_images.txt` is on GitHub and the CVMFS paths are world-readable), so they are fine to publish. Error strings are reduced to the exception class plus the first line, truncated to 200 characters, and scrubbed of anything that looks like a URL query string, token or password. Hostname and filesystem paths are left out unless explicitly enabled.
+- **Elapsed times are not stored**; the page computes them from start times so they tick between refreshes.
+- **`sync.state`**: `running`, `cleanup`, `idle` (with `last_run`, `next_run_at`), `aborted` (with `interrupted_reason`), or `unknown` (no runs yet). `sync.possibly_stuck` is set when the current phase has run longer than the larger of 2 hours and 3 times the last build of that image.
+- **`next_run_at`** is estimated as the later of last start plus the timer interval and last finish. Runs usually outlast the 15 minute interval, so in practice the next run starts within the timer's 1 minute randomized delay and the idle state is brief.
+- **`eta_s`**: how long the remaining entries plus cleanup took in the previous completed run, minus time already spent on the current entry. New builds cannot be predicted, so it excludes them.
+- **`next`** shows at most five more tags of the wildcard in progress, then a `more_tags` item with the count of the rest, then the following list entries.
+- **`failing`** lists images whose most recent result is a failure and that failed in the latest completed (or current) run, so entries removed from the list drop off.
+- **Sanitising**: image names are already public (`docker_images.txt` is on GitHub, CVMFS paths are world-readable). Error text is reduced to one line of at most 200 characters, with URL query strings, user info, bearer tokens and `token=`/`password=`-style values removed. The list source is included only when it is an `https://` URL. Hostname, PID and filesystem paths are never published.
 
 ## 6. Presentation
 
-### 6.1 On-node CLI (phase 1, no network involved)
-
-Opens the database with `file:...?mode=ro`, so it can't write.
+### 6.1 CLI on the node
 
 ```
 $ cvmfs-sync-status
-cvmfs-singularity-sync   RUNNING   run #1234, started 54m 13s ago
-  entry 412/588   checked 2211: 3 built, 1 relinked, 2201 unchanged, 6 failed
-  ETA ~26 min (excluding new builds)
+cvmfs-singularity-sync   RUNNING   run #958, started 1h 02m ago
+  entry 452/588   checked 1292: 5 built, 1 linked, 1280 unchanged, 7 failed
+  ETA ~10m 11s (based on run #957, excluding new builds)
 
-Current  pytorch/pytorch:2.4.0-cuda12.1-cudnn9-devel   (tag 13/37 of pytorch/pytorch:*)
-         phase build, running 18m 22s   (last build of this image: 31m 05s)
+Current  valetov/beam_track:1.2-py3.10   (tag 3/13 of valetov/beam_track:*)
+         phase build, running 18m 36s   image total 18m 37s
+         last build of this image took 31m 05s
 
-Next     pytorch/pytorch:2.4.0-cuda12.4-cudnn9-runtime
-         rocker/r-ver:latest
-         gromacs/gromacs:*   (52 tags last run)
-
-Recent changes
-  14:44  built     hub.opensciencegrid.org/htc/debian:13           7m 02s
-  14:31  failed    ghcr.io/example/foo:latest      manifest unknown (3 attempts)
-  13:58  relinked  ratpac/ratpac-two:latest-base                     0m 41s
-
-Last 24h  9 runs (median 1h 25m)   14 builds (p50 7m, p90 28m)   7 images failing
+Next
+  valetov/beam_track:1.3-py3.10
+  ...
 ```
 
-Subcommands: `recent [--changes] [-n N]`, `image NAME` (history of one image), `runs`, `stats`, `json` (prints `status.json`), `export` (see below).
+Other subcommands: `recent [--all] [-n N]`, `runs [-n N]`, `image NAME` (one image's history), `json`. These open the database with SQLite's `mode=ro`. `export` also opens it read-write once a day to prune.
 
-### 6.2 Static dashboard (phase 2)
+### 6.2 Dashboard
 
-A single `status/index.html` (no build step, no framework) that fetches `status.json` every 30 s and renders:
+`status/index.html` fetches `status.json` from the same directory every 30 seconds:
 
-1. A header with the sync state, run progress bar and ETA, and "data as of N s ago". If the snapshot is older than 5 minutes it shows a "status feed stale" banner, so a dead node or exporter is obvious.
-2. A current image card with live-ticking phase and total elapsed time, and the previous build time for comparison.
-3. Up next.
-4. Recent changes (built, re-linked, failed), with a toggle for all recent checks.
-5. Recent runs table.
-6. Stats: 24 h / 7 d / 30 d tiles, slowest builds, persistently failing images (an actionable list for whoever maintains `docker_images.txt`), and time to publish for new entries.
+1. Header: state pill (Running, Running with cleanup, Idle, Interrupted, Possibly stuck), "updated N ago", theme toggle.
+2. Current image: name, source entry and tag position, phase steps, a large live timer for the current phase, total time on the image, and a meter comparing the build so far with the last build of the same image.
+3. Run progress: elapsed, time left, entry progress bar, counts.
+4. Up next (grouped: the rest of the current wildcard, then later entries); recently published (with build, publish, size); failing images (last error under the name, how long it has failed, consecutive failed runs); all recent checks.
+5. Statistics with a 24 h / 7 d / 30 d switch: runs, median run time, images built, median build and publish times, failing images.
+6. Charts: images published per day (stacked built / linked) and median run duration per day, each with hover tooltips and a table view.
+7. Slowest builds, most rebuilt images, new list entries and time until available, recent runs.
 
-The dashboard is entirely static and reads one JSON file, so it is read-only by construction.
+Banners appear when the data is more than 5 minutes old (the node or exporter may be down) or `status.json` can't be fetched. All data is inserted with `textContent`, never as HTML. The page follows the OS light or dark setting and can be switched by hand.
 
-### 6.3 Where `status.json` goes: transport options
+### 6.3 Transport: S3
 
-The exporter writes `status.json` atomically to `/var/lib/cvmfs-singularity-sync/public/` and then runs a configurable push command, for example `--push-cmd 'rclone copyto {file} status:bucket/status.json'`. Keeping the transport as a command means the exporter needs no cloud SDK, and changing destinations is a config change.
+`cvmfs-sync-status export`, run every minute by `cvmfs-singularity-sync-status.timer`:
 
-| Option | How | Fit |
-|---|---|---|
-| **S3-compatible bucket with public read** (recommended) | `rclone` or `aws s3 cp` every 60 s; dashboard HTML in the same bucket, or on GitHub Pages with CORS on the bucket | Built for frequently overwritten small objects. Write credentials can be scoped to a single prefix. Any S3-compatible store works, for example an NRP Nautilus Ceph bucket or AWS S3. |
-| **Existing OSG/campus web server** | `rsync` or `scp` with an SSH key restricted by a forced command (`rrsync`) to one directory | Good if such a host exists. No new service. |
-| **Separate GitHub repo, orphan branch** | Force-push a single commit with `status.json` every 5 to 10 minutes; dashboard on Pages | No new infrastructure, but GitHub Pages build limits and `raw.githubusercontent.com` caching make it laggy. Must be a **separate** repo with a token scoped to it alone, never a write key for this repo, which controls what gets published. |
-| Serve directly from the node | Any httpd serving `public/` read-only, bound to an internal interface or behind a reverse proxy | Works with no design changes if you decide you are comfortable with it, but adds inbound exposure, and the view disappears when the node is down. |
+1. Builds the snapshot and writes `status.json` atomically to `/var/lib/cvmfs-singularity-sync/public/`, together with `index.html`.
+2. Uploads `status.json` with `Cache-Control: no-cache, max-age=0`, and `index.html` (with `max-age=300`) only when it has changed.
+3. Prunes the database once a day.
 
-Not recommended for live status:
+Configuration comes from `/etc/cvmfs-singularity-sync/status-s3.env` (see `status-s3.env.example`): `STATUS_S3_BUCKET`, `STATUS_S3_PREFIX`, `STATUS_S3_ENDPOINT` (for S3-compatible stores such as Ceph RGW or MinIO), `STATUS_S3_REGION`, optional `STATUS_S3_ACL`, and the standard `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`. boto3's default CRC32 request checksums are switched to "when required", because some S3-compatible stores reject them. If the upload fails, the local files are still written and the unit exits non-zero, so the failure is visible in `systemctl` and the journal.
 
-- **OSDF/Pelican**: caches objects by name, so an overwritten `status.json` would be served stale.
-- **The CVMFS repository itself**: only changes at publish time and takes minutes to propagate to Stratum 1s and clients. It could optionally carry a per-run summary (for example `/cvmfs/singularity.opensciencegrid.org/.sync/last-run.json`), written during the cleanup transaction every run already opens, at no extra publish cost. That would make the summary readable from every OSG worker node, but it is not suitable for "current image".
+Bucket setup: the page and `status.json` are served from the same bucket and prefix, so no CORS configuration is needed. Grant anonymous read on the prefix, for example:
 
-### 6.4 Metrics and alerting (optional, phase 3)
-
-If `node_exporter` with the textfile collector runs on the node, the exporter also writes `cvmfs_sync.prom`. Labels stay low-cardinality, with no image names:
-
-```
-cvmfs_sync_run_in_progress 1
-cvmfs_sync_run_started_timestamp_seconds 1.7656e9
-cvmfs_sync_current_phase_started_timestamp_seconds{phase="build"} 1.7656e9
-cvmfs_sync_last_success_timestamp_seconds 1.7656e9
-cvmfs_sync_run_images{outcome="built"} 3
-cvmfs_sync_build_seconds{quantile="0.5",window="24h"} 420
-cvmfs_sync_status_export_timestamp_seconds 1.7656e9
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Sid": "PublicReadStatus",
+    "Effect": "Allow",
+    "Principal": "*",
+    "Action": "s3:GetObject",
+    "Resource": "arn:aws:s3:::cvmfs-sync-status/*"
+  }]
+}
 ```
 
-Example alerts: no successful run in 6 h; current phase running more than 3 h; persistent failures above a threshold; exporter itself stale.
+The upload credentials need only `s3:PutObject` on that prefix. The dashboard is then at `https://<endpoint>/<bucket>/<prefix>/index.html`, or wherever the bucket's website or CDN endpoint points.
+
+Not used for live status, and why:
+
+- **OSDF/Pelican** caches objects by name, so an overwritten `status.json` would be served stale.
+- **The CVMFS repository itself** only changes at publish time and takes minutes to propagate.
 
 ## 7. Deployment
 
-New systemd units alongside the existing ones:
+1. Install `boto3` for the exporter (`requirements.txt`).
+2. Add `--status-db /var/lib/cvmfs-singularity-sync/status.sqlite` and `StateDirectory=cvmfs-singularity-sync` to the sync service (done in `cvmfs-singularity-sync.service`).
+3. Create the bucket, the public-read policy, and credentials limited to `PutObject` on the prefix.
+4. Install `/etc/cvmfs-singularity-sync/status-s3.env` (mode 0600, owned by the service user).
+5. Install and enable `cvmfs-singularity-sync-status.service` and `.timer`.
+6. Check with `cvmfs-sync-status show` on the node, and `systemctl status cvmfs-singularity-sync-status` for upload errors.
 
-```ini
-# cvmfs-singularity-sync.service (changes)
-[Service]
-StateDirectory=cvmfs-singularity-sync
-ExecStart=.../cvmfs-singularity-sync --images-url ... --status-db ${STATE_DIRECTORY}/status.sqlite
+Security summary: no listening sockets on the sync node; S3 credentials live only in the exporter's environment file; viewers get static files with no API or query parameters; published fields are an allow-list with error text scrubbed.
 
-# cvmfs-singularity-sync-status.service
-[Service]
-Type=oneshot
-ExecStart=.../cvmfs-sync-status export --db /var/lib/cvmfs-singularity-sync/status.sqlite \
-          --out /var/lib/cvmfs-singularity-sync/public --push-cmd '...'
-EnvironmentFile=-/etc/cvmfs-singularity-sync/status-push.env   # push credentials, mode 0600
-Nice=19
+## 8. Trying it locally
 
-# cvmfs-singularity-sync-status.timer
-[Timer]
-OnBootSec=1min
-OnUnitActiveSec=60s
+```
+python3 status/demo_data.py --db /tmp/demo.sqlite --state running   # or idle, stuck
+./cvmfs-sync-status --db /tmp/demo.sqlite show
+./cvmfs-sync-status --db /tmp/demo.sqlite export --out /tmp/public --no-prune
+python3 -m http.server -d /tmp/public 8000                         # open http://localhost:8000/
 ```
 
-Security summary:
+`demo_data.py` replays 30 days of simulated runs through the real recorder API, using names from `docker_images.txt`. All of its data is simulated.
 
-- No listening sockets on the sync node.
-- Push credentials live only in the exporter's environment file and can write only the status object or prefix.
-- Viewers get static files; there is no API, no query parameters, nothing to inject into.
-- Published fields are an allow-list (section 5), with error text scrubbed.
+Tests: `python3 -m unittest discover -s tests -v` (needs `requests furl sqlitedict` for the sync integration test and `boto3 moto` for the S3 tests; each is skipped if missing). CI runs them in `.github/workflows/status-tests.yml`.
 
-## 8. Rollout
+## 9. Alternatives considered
 
-| Phase | Delivers | Risk |
-|---|---|---|
-| 1 | Recorder, schema, hooks, `--status-db` flag, on-node CLI | Low: opt-in, best effort, no network |
-| 2 | Exporter, `status.json`, static dashboard, push transport, systemd units | Low: separate process; needs a push target decision |
-| 3 | Prometheus textfile metrics and alerts; optional per-run summary in CVMFS; optional backfill from journald | Optional |
-
-Backfill: since `e3e7a0a`, the journal has `singularity build image=... seconds=...` and `cvmfs_server publish image=... seconds=...` lines. A one-off script can parse `journalctl -u cvmfs-singularity-sync` into `image_runs`, so build time history is available from day one.
-
-## 9. Testing
-
-- Unit tests for the recorder and for snapshot generation against a temporary database (run start, wildcard expansion, retries, each outcome, crash recovery).
-- Fault injection: make every recorder write raise, and check that the sync result is unchanged.
-- End to end: run `--dry-run --status-db` against a small images file in CI, then validate the generated `status.json` against a JSON schema.
-- Kill the sync with `SIGKILL` mid-run on a test node and confirm the exporter reports `aborted`.
-
-## 10. Alternatives considered
-
-| Alternative | Why not (as the primary design) |
+| Alternative | Why not |
 |---|---|
-| Parse journald logs instead of instrumenting | No code change to the sync, but couples the dashboard to free-form `print()` text, can't see "what's next" without re-deriving the queue, and handles retries badly. Kept as the backfill path. |
-| Small web app (Flask or similar) on the node | Needs an inbound listener, which is the thing to avoid. |
-| Pushgateway or Prometheus only | Good for alerting, poor at "which image" and "last N images" (high-cardinality labels). Kept as an optional add-on. |
-| Recorder pushes directly from the sync process | Puts network I/O and credentials in the sync, and nothing reports when the sync is hung or dead. |
+| Parse journald logs instead of instrumenting | No change to the sync, but couples the dashboard to free-form `print()` text, can't see "what's next" without re-deriving the queue, and handles retries badly. Could still backfill build times from the `singularity build ... seconds=` lines. |
+| A web app on the node | Needs an inbound listener, which is what we wanted to avoid. |
+| Prometheus only | Good for alerting, poor at "which image" and "last N images" (high-cardinality labels). A textfile-collector add-on remains possible. |
+| Upload from the sync process | Puts network I/O and credentials in the sync, and nothing reports when the sync is hung or dead. |
+| GitHub Pages or a git branch as transport | Pages build limits and `raw.githubusercontent.com` caching make it laggy, and it would need a write credential on the internal node. |
 
-## 11. Open questions
+## 10. Open questions
 
-1. **Push target.** Is there an S3-compatible bucket, or an existing web host reachable by restricted SSH, that the sync node can push to? This is the only decision blocking phase 2.
-2. **Visibility.** Fully public, or restricted (for example behind the host's existing auth)? The design assumes public, given what it publishes.
-3. **Metrics.** Is `node_exporter` (or another collector) already on the sync node?
-4. **Retention.** Are 14 days of per-check rows and one year of builds and failures the right windows?
+1. Which S3 provider and bucket, and should the page be fully public or behind the provider's access controls?
+2. Is `node_exporter` (or another collector) on the sync node, for alerts such as "no completed run in 6 hours" or "possibly stuck"?
+3. Are 3 days of per-check rows and one year of builds and failures the right retention windows?
