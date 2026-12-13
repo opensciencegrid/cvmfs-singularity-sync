@@ -202,7 +202,7 @@ class DashboardAccessibilityTest(unittest.TestCase):
 
     def test_charts_are_named_images_and_the_table_is_the_keyboard_path(self):
         create = function_body(self.script, 'function createChart(slot)')
-        self.assertIn("h('canvas', { role: 'img', 'aria-label': m.label })", create)
+        self.assertIn("h('canvas', { role: 'img', 'aria-label': m.label, tabindex: '0' })", create)
         # The label is refreshed with the data.
         self.assertIn("entry.canvas.setAttribute('aria-label', m.label)", function_body(self.script, 'function syncChart(entry)'))
         model = function_body(self.script, 'function chartModel(key, days, today)')
@@ -212,10 +212,21 @@ class DashboardAccessibilityTest(unittest.TestCase):
         self.assertIn("'Median run time per day, last 30 days: '", model)
         self.assertIn("'latest '", model)
         self.assertIn("', range '", model)
-        # Canvas charts cannot be walked with the keyboard: that code is gone, and the tables stay.
-        for gone in ('wireBars', 'hitRect', 'chartActive', 'restoringFocus', "'ArrowLeft'", "'ArrowRight'", 'roundedTop',
-                     'createElementNS', 'publishedChart', 'runTimeChart'):
-            self.assertNotIn(gone, self.script)
+        # The canvas is one Tab stop: Left and Right move between days, Home and End jump to the ends,
+        # Escape and leaving the canvas close the tooltip. Mouse, touch and keyboard share one presenter.
+        keys = function_body(self.script, 'function chartKeydown(entry, e)')
+        for key in ("'ArrowLeft'", "'ArrowRight'", "'Home'", "'End'"):
+            self.assertIn(key, keys)
+        focus = function_body(self.script, 'function focusDay(entry, i, announce)')
+        self.assertIn('chart.setActiveElements(spots)', focus)
+        self.assertIn('presentTip(entry, i)', focus)
+        self.assertIn('entry.live.textContent', focus)
+        self.assertIn("canvas.addEventListener('keydown', e => chartKeydown(entry, e))", create)
+        self.assertIn("canvas.addEventListener('blur'", create)
+        self.assertIn("role: 'status'", create)
+        # A refresh keeps the selected day (found again by its date) and the table stays as the other path.
+        sync = function_body(self.script, 'function syncChart(entry)')
+        self.assertIn('d.date === entry.activeDate', sync)
         self.assertNotIn('<svg', self.html.split('<script>')[0].split('</style>')[1])
         table = function_body(self.script, 'function tableView(days, key, today)')
         self.assertIn("h('summary', { 'data-key': 'summary-' + key, text: 'Show as table' })", table)
@@ -433,7 +444,7 @@ class DashboardPass3Test(unittest.TestCase):
     def test_structure_hooks(self):
         for text in ('tabular-nums', '#updated:empty', '.btn-primary', "role: 'list'", "'aria-current'",
                      "'aria-expanded'", "id: 'failing'", "id: 'next'", "id: 'recently-added'", "card.id = 'runs'",
-                     "const id = 'fail-'", ':target', 'counter-increment'):
+                     "'fail-' + (n > 1", ':target', 'counter-increment'):
             self.assertIn(text, self.html)
 
     def test_no_dashes_or_model_names(self):
@@ -633,6 +644,180 @@ class DashboardChartsTest(unittest.TestCase):
         self.assertEqual(got['pe'], 'Images published per day, last 30 days: none published')
         self.assertEqual(got['re'], 'Median run time per day, last 30 days: no completed runs')
         self.assertEqual(got['none'], 2)
+
+
+class DashboardBehaviourTest(unittest.TestCase):
+    """Functions taken from the page and run in node: the lookup, the entries.json checks, the hash
+    decoding, the entries URL rule, the hold of new data and the ids of the failing rows."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.script = script_of(read_page())
+
+    def run_node(self, body):
+        node = shutil.which('node')
+        if not node:
+            self.skipTest('node is not installed')
+        s = self.script
+
+        def line(start):
+            return s[s.index(start):s.index('\n', s.index(start))]
+
+        parts = [
+            function_body_text(s, 'function shortImage(img)'),
+            function_body_text(s, 'function slug(img)'),
+            function_body_text(s, 'function haystack(...names)'),
+            line('const DOCKER_HUB_HOST ='),
+            function_body_text(s, 'function normQuery(text)'),
+            function_body_text(s, 'function rowQuery(q)'),
+            function_body_text(s, 'function findMatches(q, entries)'),
+            function_body_text(s, 'function validEntries(data)'),
+            function_body_text(s, 'function resolveEntriesUrl(raw, dataUrl)'),
+            function_body_text(s, 'function decodeHash(raw)'),
+            line('const HOLD_MAX_MS ='),
+            function_body_text(s, 'function holdReason(isPaused, busy, heldMs)'),
+            line('const ts ='),
+            function_body_text(s, 'function isNewFailure(f)'),
+            function_body_text(s, 'function failingGroups(rows)'),
+            function_body_text(s, 'function failingIds(rows)'),
+        ]
+        res = subprocess.run([node, '-e', '\n'.join(parts) + '\n' + body], capture_output=True, text=True, timeout=30)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return __import__('json').loads(res.stdout)
+
+    ENTRIES = """
+        const hub = 'registry.hub.docker.com/library/debian:latest';
+        const entries = [
+          { e: 'debian:latest', n: 1, w: false, t: [{ i: hub, p: '/cvmfs/singularity.opensciencegrid.org/library/debian:latest', o: 'unchanged' }] },
+          { e: 'quay.io/org/tool:1.*', n: 2, w: true, t: [{ i: 'quay.io/org/tool:1.0', p: '/cvmfs/singularity.opensciencegrid.org/org/tool:1.0' }] },
+          { e: 'ghcr.io/library/debian:latest', n: 3, w: false, t: [{ i: 'ghcr.io/library/debian:latest', p: '/cvmfs/singularity.opensciencegrid.org/library/debian:latest' }] },
+        ];
+        const find = text => findMatches(normQuery(text), entries).map(m => m.item ? m.item.i : m.entry.e);
+    """
+
+    def test_lookup_accepts_the_docker_hub_spellings(self):
+        spellings = ['debian:latest', 'debian', 'library/debian:latest', 'docker.io/library/debian:latest',
+                     'docker.io/debian', 'index.docker.io/library/debian', 'registry-1.docker.io/library/debian:latest',
+                     'https://hub.docker.com/_/debian', 'registry.hub.docker.com/library/debian:latest',
+                     'docker://docker.io/debian:latest', '  Docker.IO/Library/Debian  ', 'https://hub.docker.com/_/debian/tags']
+        got = self.run_node(self.ENTRIES + 'console.log(JSON.stringify(Object.fromEntries(%s.map(t => [t, find(t)]))));'
+                            % __import__('json').dumps(spellings))
+        for text in spellings:
+            self.assertIn('registry.hub.docker.com/library/debian:latest', got[text], text)
+
+    def test_lookup_keeps_other_registries_apart(self):
+        got = self.run_node(self.ENTRIES + """console.log(JSON.stringify({
+          quay: find('quay.io/library/debian'), ghcr: find('ghcr.io/library/debian:latest'), none: find('no-such-image-zz'),
+          norm: [normQuery('quay.io/x/y'), normQuery('docker.io/x/y'), normQuery('registry.hub.docker.com/x/y'), normQuery('')] }));""")
+        self.assertEqual(got['quay'], [])
+        self.assertEqual(got['ghcr'], ['ghcr.io/library/debian:latest'])
+        self.assertEqual(got['none'], [])
+        self.assertEqual(got['norm'], ['quay.io/x/y', 'x/y', 'x/y', ''])
+
+    def test_lookup_accepts_a_cvmfs_path(self):
+        got = self.run_node(self.ENTRIES + """console.log(JSON.stringify({
+          a: find('/cvmfs/singularity.opensciencegrid.org/library/debian:latest'),
+          b: find('/cvmfs/singularity.opensciencegrid.org/library/debian:latest/'),
+          c: find('/cvmfs/singularity.opensciencegrid.org/org/tool:1.0'),
+          d: find('/cvmfs/singularity.opensciencegrid.org/nothing'),
+          row: rowQuery(normQuery('/cvmfs/singularity.opensciencegrid.org/library/debian:latest/')) }));""")
+        self.assertEqual(got['a'], ['registry.hub.docker.com/library/debian:latest', 'ghcr.io/library/debian:latest'])
+        self.assertEqual(got['b'], got['a'])
+        self.assertEqual(got['c'], ['quay.io/org/tool:1.0'])
+        self.assertEqual(got['d'], [])
+        self.assertEqual(got['row'], 'library/debian:latest')
+
+    def test_post_commit_steps_are_isolated_and_other_small_fixes(self):
+        render = function_body(self.script, 'function render()')
+        tail = render[render.index('const after = ['):]
+        for step in ('restoreFocus', 'renderHelpLinks', 'applyFilter', 'renderSearch', 'handleHash'):
+            self.assertIn(step, tail)
+        self.assertIn('try { step(); } catch (e) { console.error(', tail)
+        self.assertIn("pointerover', e => { overChart = !!(e.target.closest && e.target.closest('.chart-box'))", self.script)
+        self.assertNotIn("closest('.chart')", self.script)
+        self.assertIn("'data-key': key ? 'copy-' + key : null", function_body(self.script, 'function copyButton(path, name, key)'))
+        self.assertNotIn("'aria-label': 'Marks used below'", self.script)
+        self.assertIn('data.schema !== 1', function_body(self.script, 'function validEntries(data)'))
+        load = function_body(self.script, 'async function loadEntries()')
+        self.assertIn('.catch(e => console.error(e))', load)
+        self.assertIn("'Image list as of '", self.script)
+
+    def test_wildcard_entry_matches_by_its_text(self):
+        got = self.run_node("""const entries = [{ e: 'org/tool:2.*', n: 1, w: true, t: [] }];
+          console.log(JSON.stringify(findMatches(normQuery('org/tool:2'), entries).map(m => [m.entry.e, m.item])));""")
+        self.assertEqual(got, [['org/tool:2.*', None]])
+
+    def test_entries_json_validation(self):
+        got = self.run_node("""
+          const good = { i: 'a/b:1', p: '/cvmfs/r/a/b:1', o: 'built' };
+          const doc = { schema: 1, entries: [null, 5, { e: 'x' }, { e: 'x', t: 'no' }, { e: 7, t: [] },
+            { e: 'a/b:1', n: 1, w: false, t: [good, null, { p: 'no name' }, { i: 3 }] }] };
+          const v = validEntries(doc);
+          console.log(JSON.stringify({
+            ok: v && v.entries.map(e => [e.e, e.t.length]),
+            schema2: validEntries({ schema: 2, entries: [] }), noSchema: validEntries({ entries: [] }),
+            str: validEntries({ schema: '1', entries: [] }), noList: validEntries({ schema: 1, entries: {} }),
+            nul: validEntries(null), arr: validEntries([]),
+            fields: v.entries[0].t[0] }));""")
+        self.assertEqual(got['ok'], [['a/b:1', 1]])
+        for bad in ('schema2', 'noSchema', 'str', 'noList', 'nul', 'arr'):
+            self.assertIsNone(got[bad], bad)
+        self.assertEqual(got['fields']['i'], 'a/b:1')
+        self.assertEqual(got['fields']['o'], 'built')
+
+    def test_hash_decoding_never_throws(self):
+        got = self.run_node("""console.log(JSON.stringify([decodeHash('%'), decodeHash('fail-%E0%A4%A'), decodeHash('fail-a%2Fb'), decodeHash('')]));""")
+        self.assertEqual(got, ['%', 'fail-%E0%A4%A', 'fail-a/b', ''])
+
+    def test_entries_url_must_be_next_to_the_status_data(self):
+        got = self.run_node("""
+          const data = new URL('https://bucket.example.org/dir/status.json');
+          const t = raw => { const u = resolveEntriesUrl(raw, data); return u && u.href; };
+          console.log(JSON.stringify({
+            rel: t('entries.json'), abs: t('https://bucket.example.org/dir/entries.json'), below: t('sub/entries.json'),
+            otherOrigin: t('https://evil.example.com/dir/entries.json'), http: t('http://bucket.example.org/dir/entries.json'),
+            up: t('../entries.json'), otherDir: t('/other/entries.json'), root: t('/entries.json'),
+            data: t('data:application/json,{}'), blob: t('blob:https://bucket.example.org/x'), file: t('file:///dir/entries.json'),
+            num: t(5), none: t(undefined),
+            fileData: resolveEntriesUrl('data:application/json,{}', new URL('file:///tmp/status.json')) }));""")
+        self.assertEqual(got['rel'], 'https://bucket.example.org/dir/entries.json')
+        self.assertEqual(got['abs'], got['rel'])
+        self.assertEqual(got['below'], 'https://bucket.example.org/dir/sub/entries.json')
+        for bad in ('otherOrigin', 'http', 'up', 'otherDir', 'root', 'data', 'blob', 'file', 'num', 'none', 'fileData'):
+            self.assertIsNone(got[bad], bad)
+
+    def test_busy_reader_holds_data_for_a_minute_at_most(self):
+        got = self.run_node("""console.log(JSON.stringify({
+          idle: holdReason(false, false, 0), busy: holdReason(false, true, 1000), busyLong: holdReason(false, true, HOLD_MAX_MS),
+          paused: holdReason(true, false, 0), pausedLong: holdReason(true, true, 10 * HOLD_MAX_MS), max: HOLD_MAX_MS }));""")
+        self.assertEqual(got['idle'], None)
+        self.assertEqual(got['busy'], 'busy')
+        self.assertEqual(got['busyLong'], None)
+        self.assertEqual(got['paused'], 'paused')
+        self.assertEqual(got['pausedLong'], 'paused')
+        self.assertEqual(got['max'], 60000)
+
+    def test_failing_ids_follow_the_row_order_and_suffix_collisions(self):
+        got = self.run_node("""
+          let snap = { sync: { run_started_at: '2025-01-02T00:00:00Z' } };
+          const f = (image, since, ok, runs) => ({ image, failing_since: since, last_success_at: ok, consecutive_failures: runs });
+          const rows = [f('a.io/x/y:1', '2025-01-01T00:00:00Z', '2024-12-01T00:00:00Z', 5),
+                        f('b.io/x/y:1', '2025-01-02T01:00:00Z', null, 1),
+                        f('c.io/x-y:1', '2024-12-30T00:00:00Z', '2024-12-01T00:00:00Z', 3)];
+          console.log(JSON.stringify([...failingIds(rows)]));""")
+        ids = dict(got)
+        self.assertEqual(ids['b.io/x/y:1'], 'fail-b-io-x-y-1')
+        self.assertEqual(ids['a.io/x/y:1'], 'fail-a-io-x-y-1')
+        self.assertEqual(len(set(ids.values())), 3)
+
+    def test_failing_ids_get_a_suffix_when_slugs_collide(self):
+        got = self.run_node("""
+          let snap = { sync: { run_started_at: '2025-01-02T00:00:00Z' } };
+          const rows = [{ image: 'registry.hub.docker.com/library/foo:1', failing_since: '2025-01-01T00:00:00Z', last_success_at: 'z', consecutive_failures: 5 },
+                        { image: 'registry.hub.docker.com/library/foo-1', failing_since: '2024-01-01T00:00:00Z', last_success_at: 'z', consecutive_failures: 5 }];
+          console.log(JSON.stringify([...failingIds(rows)]));""")
+        self.assertEqual(dict(got), {'registry.hub.docker.com/library/foo:1': 'fail-foo-1',
+                                     'registry.hub.docker.com/library/foo-1': 'fail-foo-1-2'})
 
 
 if __name__ == '__main__':

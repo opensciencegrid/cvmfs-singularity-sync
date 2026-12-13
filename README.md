@@ -31,7 +31,7 @@ version in the script URL in `status/index.html`, recompute the hash with
 `openssl dgst -sha384 -binary chart.umd.min.js | openssl base64 -A` on the `dist/chart.umd.min.js`
 of the npm package, and update the constants in `tests/test_dashboard.py`; CI and the Pages build
 run `status/check_chartjs_sri.sh`, which fails if the hash is wrong.
-The page is about 148 KB (42 KB gzipped) plus about 75 KB gzipped for Chart.js, which the browser
+The page is about 156 KB (45 KB gzipped) plus about 75 KB gzipped for Chart.js, which the browser
 caches.
 
 See [docs/status-interface-design.md](docs/status-interface-design.md) for the design and the

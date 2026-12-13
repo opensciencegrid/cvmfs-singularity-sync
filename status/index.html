@@ -633,6 +633,7 @@ const ENTRIES_TTL_MS = 5 * 60 * 1000;
 const SUPPORTED_SCHEMA = 1;
 const STALE_AFTER_S = 300;
 const MAX_MATCHES = 10;
+const HOLD_MAX_MS = 60 * 1000;   // data held back because the reader is busy is shown after this long anyway
 const SVGNS = 'http://www.w3.org/2000/svg';
 const OUTCOME = {
   built: 'Built', relinked: 'Linked', unchanged: 'Unchanged', failed: 'Failed',
@@ -688,6 +689,7 @@ const openRows = new Set();  // keys of the expandable rows (disclosure buttons)
 let feedGen = null;          // generated_at (seconds) of the newest data received, shown or not
 let paused = false;          // the reader paused updates
 let pending = null;          // newest data received but not shown (paused, or the reader is busy)
+let heldSince = 0;           // when the oldest data that is still held back was received
 let overChart = false;       // the pointer is over a chart
 let query = '';              // what the search box holds, trimmed
 const entriesState = { status: 'idle', data: null, at: 0, failedAt: 0, promise: null };
@@ -956,8 +958,8 @@ function copyText(text, button) {
   else fallback();
 }
 
-function copyButton(path, name) {
-  return h('button', { class: 'btn-copy', type: 'button', 'aria-label': 'Copy path of ' + name, onclick: e => copyText(path, e.currentTarget) }, 'Copy');
+function copyButton(path, name, key) {
+  return h('button', { class: 'btn-copy', type: 'button', 'aria-label': 'Copy path of ' + name, 'data-key': key ? 'copy-' + key : null, onclick: e => copyText(path, e.currentTarget) }, 'Copy');
 }
 
 // An expandable row: a button that names the row and shows or hides the panel it controls.
@@ -1437,9 +1439,9 @@ function addedCard() {
   return card;
 }
 
-function pathRow(image, name) {
+function pathRow(image, name, key) {
   const path = cvmfsPath(image);
-  return h('div', { class: 'pathrow' }, h('span', { class: 'path', text: path }), copyButton(path, name));
+  return h('div', { class: 'pathrow' }, h('span', { class: 'path', text: path }), copyButton(path, name, key));
 }
 
 function changesCard() {
@@ -1470,7 +1472,7 @@ function changesCard() {
     body.push(h('tr', { class: 'detail-row', 'data-detail': '' },
       h('td', { colspan: '7' }, h('div', { class: 'detail', id: panel, hidden: open ? null : '' },
         h('dl', null,
-          h('dt', { text: 'CVMFS path' }), h('dd', null, pathRow(r.image, shortImage(r.image))),
+          h('dt', { text: 'CVMFS path' }), h('dd', null, pathRow(r.image, shortImage(r.image), key)),
           h('dt', { text: 'Finished' }), h('dd', { text: fmtWhen(r.finished_at) }),
           h('dt', { text: 'Result' }), h('dd', { text: (OUTCOME[r.outcome] || r.outcome) + ', took ' + fmtDur(r.duration_s) }),
           r.build_s !== undefined ? [h('dt', { text: 'Build' }), h('dd', { text: fmtDur(r.build_s) })] : null,
@@ -1493,11 +1495,29 @@ function isNewFailure(f) {
   return f.consecutive_failures === 1 && began !== null && (ts(f.failing_since) || 0) >= began - 1;
 }
 
-function failingRow(f, fresh, slugs) {
-  const base = slug(f.image);
-  const n = (slugs.get(base) || 0) + 1;
-  slugs.set(base, n);
-  const id = 'fail-' + (n > 1 ? base + '-' + n : base);
+// The failing images in the three groups the card shows them in, most urgent first.
+function failingGroups(rows) {
+  const byNewest = (a, b) => (ts(b.failing_since) || 0) - (ts(a.failing_since) || 0);
+  const fresh = rows.filter(isNewFailure).sort(byNewest);
+  const rest = rows.filter(f => !isNewFailure(f));
+  return { fresh, ongoing: rest.filter(f => f.last_success_at).sort(byNewest), never: rest.filter(f => !f.last_success_at).sort(byNewest) };
+}
+
+// The id of each failing row: "fail-" + slug, with "-2", "-3" for images whose slugs collide.
+// The rows, the banner and the search results all link to these, so they all come from here.
+function failingIds(rows) {
+  const g = failingGroups(rows), slugs = new Map(), ids = new Map();
+  [...g.fresh, ...g.ongoing, ...g.never].forEach(f => {
+    const base = slug(f.image);
+    const n = (slugs.get(base) || 0) + 1;
+    slugs.set(base, n);
+    ids.set(f.image, 'fail-' + (n > 1 ? base + '-' + n : base));
+  });
+  return ids;
+}
+
+function failingRow(f, fresh, ids) {
+  const id = ids.get(f.image);
   const known = !!f.last_success_at;
   const listing = f.outcome === 'expand_failed';
   const panel = 'd-' + id;
@@ -1519,7 +1539,7 @@ function failingRow(f, fresh, slugs) {
     h('div', { class: 'detail', id: panel, hidden: open ? null : '' },
       h('dl', null,
         h('dt', { text: listing ? 'Tag listing error' : 'Error' }), h('dd', { class: 'raw', text: f.last_error || 'no error message' }),
-        listing ? null : [h('dt', { text: 'CVMFS path' }), h('dd', null, pathRow(f.image, shortImage(f.image)))],
+        listing ? null : [h('dt', { text: 'CVMFS path' }), h('dd', null, pathRow(f.image, shortImage(f.image), id))],
         h('dt', { text: 'First failed' }), h('dd', { text: fmtWhen(f.failing_since) }),
         h('dt', { text: 'Last failed' }), h('dd', { text: fmtWhen(f.last_failed_at) }),
         h('dt', { text: 'Last success' }), h('dd', { text: known ? fmtWhen(f.last_success_at) : 'none on record' }))));
@@ -1533,13 +1553,9 @@ function failingCard() {
   if (!rows.length) { card.append(h('div', { class: 'empty', text: 'Every image succeeded in the latest run.' })); return card; }
   // Three groups, most urgent first: images that started failing in the latest run, images that
   // have been failing for a while, and those that never succeeded (collapsed: they are known).
-  const byNewest = (a, b) => (ts(b.failing_since) || 0) - (ts(a.failing_since) || 0);
-  const fresh = rows.filter(isNewFailure).sort(byNewest);
-  const rest = rows.filter(f => !isNewFailure(f));
-  const ongoing = rest.filter(f => f.last_success_at).sort(byNewest);
-  const never = rest.filter(f => !f.last_success_at).sort(byNewest);
-  const slugs = new Map();
-  const list = (items, isFresh) => h('ul', { class: 'frows' }, items.map(f => failingRow(f, isFresh, slugs)));
+  const { fresh, ongoing, never } = failingGroups(rows);
+  const ids = failingIds(rows);
+  const list = (items, isFresh) => h('ul', { class: 'frows' }, items.map(f => failingRow(f, isFresh, ids)));
   if (fresh.length) {
     card.append(h('div', { 'data-filter-scope': '' },
       h('h3', { class: 'group-head crit' }, h('i', { class: 'mark failed', 'aria-hidden': 'true' }), 'New since the last run (' + fresh.length + ')'),
@@ -1562,7 +1578,7 @@ function failingCard() {
 
 function legendMarks() {
   const item = (cls, text) => h('span', null, h('i', { class: 'mark ' + cls, 'aria-hidden': 'true' }), text);
-  return h('p', { class: 'legend marks', 'aria-label': 'Marks used below' },
+  return h('p', { class: 'legend marks' },
     item('built', 'Built'), item('relinked', 'Linked'), item('unchanged', 'Unchanged'), item('failed', 'Failed or tag listing failed'));
 }
 
@@ -1906,6 +1922,7 @@ function chartTooltip(entry, context) {
 function presentTip(entry, i) {
   const m = entry.model, d = m.days[i], chart = entry.chart;
   entry.active = i;
+  entry.activeDate = d.date;
   const rect = chart.canvas.getBoundingClientRect(), a = chart.chartArea;
   const x = rect.left + chart.scales.x.getPixelForValue(i);
   let y, rows;
@@ -1918,6 +1935,43 @@ function presentTip(entry, i) {
     rows = [['Median run', fmtDur(d.run_p50_s)], ['Runs completed', fmtNum(d.runs)]];
   }
   showTip({ x, y }, dayLabel(d.date) + (d.date === m.today ? ' (today so far)' : ''), rows, entry.clear);
+  return rows;
+}
+
+// Keyboard: the canvas is one Tab stop. Left and Right move between days, Home and End go to the
+// first and last, Escape and leaving the canvas close the tooltip. The day is highlighted by
+// Chart.js (setActiveElements) and shown by the same presenter as the mouse and a tap; what the
+// tooltip says is also put in a live region, because #tip is hidden from assistive technology.
+function focusDay(entry, i, announce) {
+  const m = entry.model, chart = entry.chart;
+  if (!m.days.length) return;
+  i = Math.max(0, Math.min(m.days.length - 1, i));
+  entry.kbd = true;
+  const spots = chart.data.datasets.map((set, datasetIndex) => ({ datasetIndex, index: i }));
+  const at = { x: chart.scales.x.getPixelForValue(i), y: chart.chartArea.top };
+  chart.setActiveElements(spots);
+  chart.tooltip.setActiveElements(spots, at);
+  chart.update('none');
+  const rows = presentTip(entry, i);
+  if (announce) {
+    const d = m.days[i];
+    entry.live.textContent = dayLabel(d.date) + (d.date === m.today ? ' (today so far)' : '') + ': ' +
+      rows.map(([k, v]) => k + ' ' + v).join(', ');
+  }
+}
+
+function chartKeydown(entry, e) {
+  const n = entry.model.days.length;
+  if (!n || e.altKey || e.ctrlKey || e.metaKey) return;
+  const cur = entry.active === null ? n - 1 : entry.active;
+  let j;
+  if (e.key === 'ArrowLeft') j = cur - 1;
+  else if (e.key === 'ArrowRight') j = cur + 1;
+  else if (e.key === 'Home') j = 0;
+  else if (e.key === 'End') j = n - 1;
+  else return;
+  e.preventDefault();
+  focusDay(entry, entry.active === null && (e.key === 'ArrowLeft' || e.key === 'ArrowRight') ? cur : j, true);
 }
 
 // Put the latest data into a chart that exists (same instance, no animation).
@@ -1930,24 +1984,34 @@ function syncChart(entry) {
   entry.canvas.setAttribute('aria-label', m.label);
   chart.update('none');
   if (entry.active === null) return;
-  if (entry.active < m.days.length && tipClear === entry.clear) presentTip(entry, entry.active);
-  else entry.clear();
+  // The same day stays selected (it may have moved when a new day was added), if it still exists.
+  const i = m.days.findIndex(d => d.date === entry.activeDate);
+  if (i < 0 || tipClear !== entry.clear) { entry.clear(); return; }
+  if (entry.kbd) focusDay(entry, i, false); else presentTip(entry, i);
 }
 
 function createChart(slot) {
   const m = slot._model;
-  const canvas = h('canvas', { role: 'img', 'aria-label': m.label });
-  const box = h('div', { class: 'chart-box' }, canvas);
+  const canvas = h('canvas', { role: 'img', 'aria-label': m.label, tabindex: '0' });
+  const live = h('div', { class: 'sr-only', role: 'status' });
+  const box = h('div', { class: 'chart-box' }, canvas, live);
   slot.append(box);
-  const entry = { key: m.key, box, canvas, model: m, theme: chartTheme(), active: null, chart: null, clear: null };
+  const entry = { key: m.key, box, canvas, live, model: m, theme: chartTheme(), active: null, activeDate: null, kbd: false, chart: null, clear: null };
   // Clears the highlight when the tooltip is closed from outside (Escape, a tap elsewhere).
   entry.clear = () => {
     entry.active = null;
+    entry.kbd = false;
     if (!entry.chart) return;
     entry.chart.tooltip.setActiveElements([], { x: 0, y: 0 });
     entry.chart.setActiveElements([]);
     entry.chart.update('none');
   };
+  canvas.addEventListener('keydown', e => chartKeydown(entry, e));
+  // Tabbing in shows the last day (what a pointer would not have to hunt for); a click does not.
+  canvas.addEventListener('focus', () => {
+    if (entry.chart && entry.active === null && canvas.matches(':focus-visible')) focusDay(entry, entry.model.days.length - 1, true);
+  });
+  canvas.addEventListener('blur', () => { if (entry.kbd) hideTip(); });
   try {
     entry.chart = new Chart(canvas, m.key === 'published' ? publishedConfig(entry) : runtimeConfig(entry));
   } catch (err) {
@@ -2138,12 +2202,9 @@ function attentionItems() {
   }
   const fresh = (snap.failing || []).filter(isNewFailure);
   if (fresh.length) {
-    const slugs = new Map();
+    const ids = failingIds(snap.failing || []);
     const lines = fresh.slice(0, 3).map(f => {
-      const base = slug(f.image);
-      const n = (slugs.get(base) || 0) + 1;
-      slugs.set(base, n);
-      return h('li', null, link(shortImage(f.image), '#fail-' + (n > 1 ? base + '-' + n : base)), ': ' + failureCause(f.last_error).lead.trim() +
+      return h('li', null, link(shortImage(f.image), '#' + ids.get(f.image)), ': ' + failureCause(f.last_error).lead.trim() +
         (failureCause(f.last_error).link ? ' ' + failureCause(f.last_error).link.toLowerCase() + (failureCause(f.last_error).tail || '') : ''));
     });
     items.push(alertItem('critical',
@@ -2274,13 +2335,20 @@ function render() {
     kept.fresh.forEach(node => node.querySelectorAll('.chart-slot').forEach(updateSlot));
     dropOrphanCharts();
   } catch (e) { console.error(e); }
-  if (chartsState === 'failed') openChartTables();
-  markScrollables();
-  restoreFocus(kept.focusKey);
-  renderHelpLinks();
-  applyFilter();
-  renderSearch();
-  handleHash(false);
+  // Everything after the commit is cosmetic and runs on a page that is already updated: each step
+  // is isolated, so a throw in one is logged and can neither undo the new data nor hide the page.
+  const after = [
+    ['open tables', () => { if (chartsState === 'failed') openChartTables(); }],
+    ['scrollable regions', markScrollables],
+    ['focus', () => restoreFocus(kept.focusKey)],
+    ['help links', renderHelpLinks],
+    ['filter', applyFilter],
+    ['search', renderSearch],
+    ['hash', () => handleHash(false)],
+  ];
+  for (const [name, step] of after) {
+    try { step(); } catch (e) { console.error('render step failed (' + name + ')', e); }
+  }
 }
 
 // Put the new sections in place of the old ones, replacing only those whose fingerprint changed.
@@ -2378,8 +2446,14 @@ function renderHelpLinks() {
 // class for the moment after a refresh replaced the element that was the target).
 let handledHash = null;
 
+// The fragment as text. A malformed escape (#% or #a%E0%A4%A) is a typo in a link, not an error:
+// it is used as it is.
+function decodeHash(raw) {
+  try { return decodeURIComponent(raw); } catch (e) { return raw; }
+}
+
 function handleHash(force) {
-  const id = decodeURIComponent(location.hash.slice(1));
+  const id = decodeHash(location.hash.slice(1));
   document.querySelectorAll('.target-hl').forEach(el => { if (el.id !== id) el.classList.remove('target-hl'); });
   if (!id) { handledHash = null; return; }
   const el = document.getElementById(id);
@@ -2395,12 +2469,30 @@ function handleHash(force) {
 addEventListener('hashchange', () => handleHash(true));
 
 // The search box filters every list on the page to the rows that contain the text.
+// What a pasted name is reduced to before matching. The names in the lists are the exporter's
+// canonical ones (registry.hub.docker.com/library/debian:latest, with the short form debian:latest
+// searched too), so every spelling of a Docker Hub image is reduced to the part that follows the
+// registry: docker.io/library/debian:latest, docker.io/debian, index.docker.io/..., the Hub's
+// own pages (hub.docker.com/_/debian, hub.docker.com/r/org/name). Other registries keep their
+// host, so quay.io/x/y never finds a Docker Hub image. A /cvmfs/ path is kept as a path.
+const DOCKER_HUB_HOST = /^(?:(?:index\.|registry-1\.|registry\.)?docker\.io|registry\.hub\.docker\.com)\//;
 function normQuery(text) {
-  return text.trim().toLowerCase().replace(/^(docker|https?):\/\//, '');
+  let q = text.trim().toLowerCase().replace(/^(docker|https?):\/\//, '');
+  q = q.replace(/[?#].*$/, '');
+  if (q.startsWith('/cvmfs/')) return q.replace(/\/+$/, '');
+  q = q.replace(/\/+$/, '');
+  const page = /^(?:www\.)?hub\.docker\.com\/(?:_|r)\//.test(q);
+  if (page) q = q.replace(/^[^/]*\/(?:_|r)\//, 'registry.hub.docker.com/').replace(/\/(?:tags|general)$/, '');
+  return q.replace(DOCKER_HUB_HOST, '').replace(/\/+$/, '');
+}
+
+// The part of a /cvmfs/<repository>/ path that names the image; rows are matched by name.
+function rowQuery(q) {
+  return q.replace(/^\/cvmfs\/[^/]*\//, '');
 }
 
 function applyFilter() {
-  const q = normQuery(query);
+  const q = rowQuery(normQuery(query));
   const app = document.getElementById('app');
   app.querySelectorAll('[data-search]').forEach(el => {
     const hide = !!q && !el.dataset.search.includes(q);
@@ -2422,12 +2514,42 @@ function applyFilter() {
 
 // The lookup: every list entry with its images, from entries.json when there is one, else only
 // what the status data lists (recent checks, failures, what is next).
-function entriesUrl() {
-  if (!snap || typeof snap.entries_url !== 'string') return null;
+// The lookup file is trusted only when it is served next to status.json: http or https, the same
+// origin, and in the directory of the data URL or below it (a path-style bucket endpoint holds
+// other buckets under the same origin; data:, blob: and file: URLs are never followed).
+function resolveEntriesUrl(raw, dataUrl) {
+  if (typeof raw !== 'string') return null;
   try {
-    const url = new URL(snap.entries_url, DATA_URL);
-    return url.origin === DATA_URL.origin ? url : null;
+    const url = new URL(raw, dataUrl);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+    if (url.origin !== dataUrl.origin) return null;
+    const dir = dataUrl.pathname.slice(0, dataUrl.pathname.lastIndexOf('/') + 1);
+    return url.pathname.startsWith(dir) ? url : null;
   } catch (e) { return null; }
+}
+
+function entriesUrl() {
+  return snap ? resolveEntriesUrl(snap.entries_url, DATA_URL) : null;
+}
+
+// entries.json as the page can use it: schema 1 and a list of entries, from which every record
+// that is not an object with an array of images is dropped, and so is every image without a
+// name. Anything else makes the whole file unusable (null), and the search falls back to the
+// images on the page.
+function validEntries(data) {
+  if (!data || typeof data !== 'object' || data.schema !== 1 || !Array.isArray(data.entries)) return null;
+  const str = v => typeof v === 'string' ? v : undefined;
+  const entries = [];
+  for (const e of data.entries) {
+    if (!e || typeof e !== 'object' || !Array.isArray(e.t) || typeof e.e !== 'string') continue;
+    const t = [];
+    for (const it of e.t) {
+      if (!it || typeof it !== 'object' || typeof it.i !== 'string') continue;
+      t.push({ i: it.i, p: str(it.p), o: str(it.o), c: str(it.c), u: str(it.u), f: str(it.f), x: str(it.x) });
+    }
+    entries.push({ e: e.e, n: typeof e.n === 'number' ? e.n : null, w: e.w === true, t });
+  }
+  return { schema: 1, entries };
 }
 
 function entriesFresh() {
@@ -2442,9 +2564,9 @@ async function loadEntries() {
   entriesState.promise = (async () => {
     try {
       const data = await fetchJSON(url);
-      const ok = data && typeof data === 'object' && typeof data.schema === 'number' && Array.isArray(data.entries);
-      if (!ok) throw new FetchFailure('invalid');
-      entriesState.data = data;
+      const valid = validEntries(data);
+      if (!valid) throw new FetchFailure('invalid');
+      entriesState.data = valid;
       entriesState.at = Date.now();
       entriesState.failedAt = 0;
       entriesState.status = 'ok';
@@ -2453,9 +2575,9 @@ async function loadEntries() {
       entriesState.status = entriesState.data ? 'ok' : 'error';
     } finally {
       entriesState.promise = null;
-      renderSearch(true);
+      try { renderSearch(true); } catch (e) { console.error(e); }
     }
-  })();
+  })().catch(e => console.error(e));
 }
 
 // Records for the lookup from the status data alone: an image per row of the lists it carries.
@@ -2487,11 +2609,13 @@ function lookupSource() {
 
 function findMatches(q, entries) {
   const out = [];
+  const path = q.startsWith('/cvmfs/');
   for (const e of entries) {
     let any = false;
     for (const it of e.t) {
-      if (haystack(it.i).includes(q)) { out.push({ entry: e, item: it }); any = true; }
+      if (path ? !!it.p && it.p.toLowerCase().includes(q) : haystack(it.i).includes(q)) { out.push({ entry: e, item: it }); any = true; }
     }
+    if (path) continue;
     // A pattern entry such as org/tool:1.* matches by its text even when no tag matched.
     if (!any && (!e.t.length || e.w) && haystack(e.e).includes(q)) out.push({ entry: e, item: null });
   }
@@ -2516,7 +2640,8 @@ function matchLine(m, total) {
       item.f ? ' since ' + fmtDay(item.f) : '', '. ');
     const c = failureCause(item.x);
     status.append(...[c.lead, c.link ? link(c.link, ISSUES_URL) : null, c.tail || ''].filter(Boolean));
-    if ((snap.failing || []).some(f => f.image === item.i)) status.append(' ', link('Details', '#fail-' + slug(item.i)));
+    const failId = failingIds(snap.failing || []).get(item.i);
+    if (failId) status.append(' ', link('Details', '#' + failId));
   } else if (item && AVAILABLE.includes(item.o)) {
     mark = item.o === 'unchanged' || item.o === 'verified' ? 'unchanged' : item.o;
     status.append(...[h('strong', { text: 'On CVMFS' }), item.u ? '. Published, unchanged since ' + fmtDay(item.u) : '. Last checked ', item.u ? null : liveAgo(item.c), '.'].filter(Boolean));
@@ -2565,6 +2690,8 @@ function renderSearch(flush) {
   let noteText = '';
   if (loading) noteText = 'Looking in the full image list…';
   else if (!src.full) noteText = 'Full lookup is unavailable, so this searches only the images shown on this page.';
+  // Old data is better than none, but it is said how old: the list could not be refreshed.
+  else if (!entriesFresh() && (!entriesUrl() || entriesState.failedAt)) noteText = 'Image list as of ' + fmtClock(entriesState.at / 1000);
   if (note.textContent !== noteText) note.textContent = noteText;
 
   const nodes = matches.slice(0, MAX_MATCHES).map(m => matchLine(m, total));
@@ -2702,19 +2829,27 @@ function readerBusy() {
   return overChart;
 }
 
-document.addEventListener('pointerover', e => { overChart = !!(e.target.closest && e.target.closest('.chart')); });
+// Why newly received data is not shown yet: 'paused' until the reader resumes, 'busy' while they
+// are reading (a selection, the pointer over a plot) but for no longer than HOLD_MAX_MS.
+function holdReason(isPaused, busy, heldMs) {
+  if (isPaused) return 'paused';
+  return busy && heldMs < HOLD_MAX_MS ? 'busy' : null;
+}
+
+// Only the plot area counts: the rest of the chart card (legend, note, table) is not read by moving over a chart.
+document.addEventListener('pointerover', e => { overChart = !!(e.target.closest && e.target.closest('.chart-box')); });
 document.addEventListener('pointerout', e => { if (!e.relatedTarget) overChart = false; });
 document.addEventListener('selectionchange', () => { if (pending) applyPending(); });
 
 function updatePauseNote() {
   const note = document.getElementById('pause-note');
-  const text = paused && pending ? 'Updates paused, new data available' : '';
+  const text = !pending ? '' : paused ? 'Updates paused, new data available' : 'New data available';
   if (note.textContent !== text) note.textContent = text;
 }
 
 // Show the newest data that was held back, if nothing holds it back any more.
 function applyPending() {
-  if (!pending || paused || readerBusy()) return;
+  if (!pending || holdReason(paused, readerBusy(), Date.now() - heldSince)) return;
   const data = pending;
   pending = null;
   try {
@@ -2881,6 +3016,7 @@ function applyData(data) {
     throw failure;
   }
   pending = null;
+  updatePauseNote();
   if (query) loadEntries();
 }
 
@@ -2896,8 +3032,8 @@ async function poll(force) {
     const data = await fetchSnapshot();
     const gen = ts(data.generated_at);
     feedGen = gen !== null && !isNaN(gen) ? gen : null;
-    if (!snap || (!paused && !readerBusy())) applyData(data);
-    else { pending = data; updatePauseNote(); }
+    if (!snap || !holdReason(paused, readerBusy(), pending ? Date.now() - heldSince : 0)) applyData(data);
+    else { if (!pending) heldSince = Date.now(); pending = data; updatePauseNote(); }
     shownFailure = null;
     lastFetchOk = true;
     lastFailure = null;
