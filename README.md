@@ -10,6 +10,15 @@ documentation pages below:
 
 The sync can record its progress (current image, what's next, recent images, timings and
 statistics) to a local SQLite database with `--status-db`. Read it on the node with
-`./cvmfs-sync-status`, or publish a read-only dashboard to an S3 bucket with
-`./cvmfs-sync-status export` (run every minute by `cvmfs-singularity-sync-status.timer`).
-See [docs/status-interface-design.md](docs/status-interface-design.md).
+`./cvmfs-sync-status`, or publish a read-only dashboard:
+
+- `./cvmfs-sync-status export` (run every minute by `cvmfs-singularity-sync-status.timer`)
+  pushes `status.json` to an S3 bucket, gzip-compressed by default.
+- The dashboard page (`status/index.html`) is published to GitHub Pages by the
+  "Status dashboard (GitHub Pages)" workflow and fetches `status.json` from the bucket.
+  This needs the repository variable `STATUS_JSON_URL` and a CORS rule on the bucket
+  (`status-s3-cors.json`). Set `STATUS_S3_UPLOAD_DASHBOARD=0` on the node in this setup.
+- Without Pages, leave the defaults and the exporter uploads the page to the bucket too.
+
+See [docs/status-interface-design.md](docs/status-interface-design.md) for the design and the
+one-time setup steps.

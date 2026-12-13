@@ -1,6 +1,6 @@
 # Read-only status interface for cvmfs-singularity-sync
 
-Status: implemented (recorder, CLI, S3 exporter, dashboard). Prometheus metrics are a possible follow-up.
+Status: implemented (recorder, CLI, S3 exporter, dashboard). The dashboard page is served from GitHub Pages and fetches `status.json` from S3 (section 6.3); S3-only hosting remains supported. Prometheus metrics are a possible follow-up.
 
 ## 1. Goals
 
@@ -26,7 +26,8 @@ Give operators and image maintainers a read-only view of what the sync is doing:
 
 1. **Separate recording from presenting.** The sync writes structured events to a local SQLite database. Every viewer reads that database or a snapshot of it. The sync never talks to the network for status.
 2. **One snapshot contract.** `status.json` feeds the static dashboard and `cvmfs-sync-status json`; the CLI's other views read the same database.
-3. **Push, don't serve.** A separate exporter uploads `status.json` and the dashboard to an S3 bucket every minute. The internal node opens no ports. If the node goes down, the last known state stays visible and the page flags it as stale.
+3. **Push, don't serve.** A separate exporter uploads `status.json` to an S3 bucket every minute. The internal node opens no ports. If the node goes down, the last known state stays visible and the page flags it as stale.
+4. **Page and data are hosted separately.** The static page is published to GitHub Pages by a workflow; the browser fetches `status.json` cross-origin from the bucket. The exporter can still upload the page too, so S3-only hosting keeps working.
 
 ## 3. Architecture
 
@@ -37,8 +38,9 @@ flowchart LR
     db -- "read-only" --> cli["cvmfs-sync-status<br/>CLI for SSH users"]
     db -- "read-only" --> exp["cvmfs-sync-status export<br/>systemd timer, 1 min"]
   end
-  exp -- "HTTPS PUT only" --> s3[("S3 bucket<br/>status.json + index.html")]
-  s3 --> dash["Static dashboard<br/>in the browser"]
+  exp -- "HTTPS PUT only" --> s3[("S3 bucket<br/>status.json")]
+  gh["GitHub Pages<br/>index.html"] --> dash["Static dashboard<br/>in the browser"]
+  s3 -- "GET, cross-origin (CORS)" --> dash
   dash --> viewers(("Anyone, read-only"))
 ```
 
@@ -48,9 +50,12 @@ flowchart LR
 | `cvmfs-singularity-sync` | Calls the recorder at each step when `--status-db` is given. |
 | `cvmfs-sync-status` | CLI: `show`, `recent`, `runs`, `image`, `json`, and `export` (writes `status.json`, uploads to S3, prunes daily). |
 | `status/index.html` | The dashboard: one static file, vanilla JS, no build step. |
+| `status/build_pages.py` | Copies the page for GitHub Pages with the `status.json` URL injected into its meta tag. Standard library only. |
+| `.github/workflows/status-pages.yml` | Builds and deploys the page to GitHub Pages. |
+| `status-s3-cors.json` | The bucket CORS rule that lets the Pages origin read `status.json`. |
 | `status/demo_data.py` | Generates a realistic database from simulated runs, for development and demos. |
 | `cvmfs-singularity-sync-status.{service,timer}`, `status-s3.env.example` | Deployment. |
-| `tests/test_sync_status.py` | Unit tests, an integration test that drives the real sync with stubbed registry and singularity, and S3 tests against moto. |
+| `tests/test_sync_status.py`, `tests/test_dashboard.py`, `tests/test_build_pages.py` | Unit tests, an integration test that drives the real sync with stubbed registry and singularity, S3 tests against moto, static checks of the page, and tests of the Pages build script. |
 
 The sync and the exporter only meet through SQLite. That keeps S3 credentials out of the sync process, lets the exporter keep reporting when the sync is wedged or dead, and means a slow upload can never delay a build.
 
@@ -143,7 +148,7 @@ The exporter prunes once a day. In the 30-day demo (about 950 runs and 1,300 che
 
 ## 5. The snapshot: `status.json`
 
-Produced by `build_snapshot()`; about 25 KB. Only these fields are published. Abridged:
+Produced by `build_snapshot()`; about 25 KB raw (section 6.4). Only these fields are published. Abridged:
 
 ```json
 {
@@ -231,29 +236,63 @@ Other subcommands: `recent [--all] [-n N]`, `runs [-n N]`, `image NAME` (one ima
 
 ### 6.2 Dashboard
 
-`status/index.html` fetches `status.json` from the same directory every 30 seconds:
+`status/index.html` fetches `status.json` every 30 seconds. Its URL comes from a meta tag in the page head:
 
-1. Header: state pill (Running, Running with cleanup, Idle, Interrupted, Possibly stuck), "updated N ago", theme toggle.
+```html
+<meta name="cvmfs-sync-status-url" content="status.json">
+```
+
+The script resolves it against the page URL. The default, `status.json`, means "next to the page", which is what S3-only hosting and the local demo use. The Pages build replaces it with the absolute URL of the bucket object (section 6.3). There is deliberately no query-string override, so nobody can craft a link that shows other data under the project's domain.
+
+Content:
+
+1. Header: state pill (Running, Running with cleanup, Idle, Interrupted, Possibly stuck, plus Loading and Unavailable before the first data), "updated N ago", theme toggle.
 2. Current image: name, source entry and tag position, phase steps, a large live timer for the current phase, total time on the image, and a meter comparing the build so far with the last build of the same image.
 3. Run progress: elapsed, time left, entry progress bar, counts.
 4. Up next (grouped: the rest of the current wildcard, then later entries); recently published (with build, publish, size); failing images (last error under the name, how long it has failed, consecutive failed runs); all recent checks.
 5. Statistics with a 24 h / 7 d / 30 d switch: runs, median run time, images built, median build and publish times, failing images.
 6. Charts: images published per day (stacked built / linked) and median run duration per day, each with hover tooltips and a table view.
 7. Slowest builds, most rebuilt images, new list entries and time until available, recent runs.
+8. Footer: where the data comes from.
 
-Banners appear when the data is more than 5 minutes old (the node or exporter may be down) or `status.json` can't be fetched. All data is inserted with `textContent`, never as HTML. The page follows the OS light or dark setting and can be switched by hand.
+All data is inserted with `textContent`, never as HTML. The page follows the OS light or dark setting and can be switched by hand.
 
-### 6.3 Transport: S3
+**Fetching and polling.**
+
+- Requests use `cache: 'no-cache'`, so the browser revalidates with the ETag and S3 answers `304 Not Modified` when the object has not changed (section 6.4).
+- A request is aborted after 20 seconds. Polling is a `setTimeout` chain, so a slow request never overlaps the next one.
+- While the tab is hidden the page does not poll. When it becomes visible again it fetches at once if the last attempt was more than 30 seconds ago. The 1-second timer that drives the live clocks keeps running.
+- A failure is classified as `timeout`, `http` (with the status code), `network` (the host is unreachable, or the CORS rule does not allow this origin; the browser does not distinguish the two) or `invalid` (not JSON, or missing `schema`, `sync` or `stats`).
+
+**Loading and error states.**
+
+- Before the first data arrives the page shows skeleton cards in the shape of the first two grid rows, "Loading sync status from HOST", `aria-busy="true"` on `main`, and the pill "Loading". The shimmer is off under `prefers-reduced-motion`.
+- If the first load fails, an error card (`role="alert"`, "Could not load the sync status") gives one sentence per failure kind, the full data URL, the page's own origin (for checking against the CORS rule), a live "Trying again in N s" countdown and a "Retry now" button. The pill reads "Unavailable".
+- If a refresh fails after data was shown, the data stays and a banner names the failure kind. A separate banner appears when the data is more than 5 minutes old (the node or exporter may be down).
+
+**Schema version skew.** The page deploys from `master`, while the exporter runs whatever version is installed on the node, so the two can disagree. The page supports `schema` 1. If it receives a larger number it still renders what it understands and shows a warning that the data uses a newer format and the page should be reloaded. The rule for changes is: upgrade the exporter first, and only then deploy a page that depends on new fields; a page must keep working with the previous schema's data.
+
+### 6.3 Transport
 
 `cvmfs-sync-status export`, run every minute by `cvmfs-singularity-sync-status.timer`:
 
-1. Builds the snapshot and writes `status.json` atomically to `/var/lib/cvmfs-singularity-sync/public/`, together with `index.html`.
-2. Uploads `status.json` with `Cache-Control: no-cache, max-age=0`, and `index.html` (with `max-age=300`) only when it has changed.
+1. Builds the snapshot and writes `status.json` atomically to `/var/lib/cvmfs-singularity-sync/public/`, together with `index.html`. The local copy stays uncompressed.
+2. Uploads `status.json` with `Content-Type: application/json; charset=utf-8` and `Cache-Control: no-cache, max-age=0`. By default it is gzip-compressed with `Content-Encoding: gzip` (`--gzip` / `--no-gzip`, `STATUS_S3_GZIP`; the compression is deterministic, so identical content gives identical bytes). `index.html` (with `max-age=300`) is uploaded only when it has changed, and not at all with `--no-dashboard-upload` (`STATUS_S3_UPLOAD_DASHBOARD=0`), which is the setting when the page is served from GitHub Pages.
 3. Prunes the database once a day.
 
-Configuration comes from `/etc/cvmfs-singularity-sync/status-s3.env` (see `status-s3.env.example`): `STATUS_S3_BUCKET`, `STATUS_S3_PREFIX`, `STATUS_S3_ENDPOINT` (for S3-compatible stores such as Ceph RGW or MinIO), `STATUS_S3_REGION`, optional `STATUS_S3_ACL`, and the standard `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`. boto3's default CRC32 request checksums are switched to "when required", because some S3-compatible stores reject them. If the upload fails, the local files are still written and the unit exits non-zero, so the failure is visible in `systemctl` and the journal.
+Configuration comes from `/etc/cvmfs-singularity-sync/status-s3.env` (see `status-s3.env.example`): `STATUS_S3_BUCKET`, `STATUS_S3_PREFIX`, `STATUS_S3_ENDPOINT` (for S3-compatible stores such as Ceph RGW or MinIO), `STATUS_S3_REGION`, optional `STATUS_S3_ACL`, `STATUS_S3_GZIP`, `STATUS_S3_UPLOAD_DASHBOARD`, and the standard `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`. The two boolean variables accept `0`, `false` or `no` to disable; an unrecognised value is an error. boto3's default CRC32 request checksums are switched to "when required", because some S3-compatible stores reject them. If the upload fails, the local files are still written and the unit exits non-zero, so the failure is visible in `systemctl` and the journal.
 
-Bucket setup: the page and `status.json` are served from the same bucket and prefix, so no CORS configuration is needed. Grant anonymous read on the prefix, for example:
+**Hosting option A: GitHub Pages for the page, S3 for the data (recommended).**
+
+- `.github/workflows/status-pages.yml` ("Status dashboard (GitHub Pages)") runs on pushes to `master` that touch `status/index.html`, `status/build_pages.py` or the workflow, and on manual dispatch. It runs `status/build_pages.py --data-url "$STATUS_JSON_URL"`, which copies the page to `_site/index.html` with the meta tag's `content` set to the HTML-escaped URL, then uploads `_site` as the Pages artifact and deploys it. The script requires an absolute `https://` URL (`--allow-http` exists for local testing only) and fails if the meta tag is missing or appears more than once.
+- The URL comes from the repository variable `STATUS_JSON_URL`, passed to the script through `env:`, never interpolated into the shell command. If the variable is empty, the workflow succeeds, prints a notice, and skips the build and deploy.
+- Permissions are `contents: read`, `pages: write` and `id-token: write`; deployments are serialised by the `pages` concurrency group without cancelling a running deploy.
+- The browser reads `status.json` cross-origin, so the bucket needs a CORS rule. `status-s3-cors.json` allows `GET` and `HEAD` from `https://opensciencegrid.github.io`, with `AllowedHeaders: ["*"]` (the `If-None-Match` revalidation header is not CORS-safelisted), `ExposeHeaders: ["ETag"]` and `MaxAgeSeconds: 3600`. Apply it with `aws s3api put-bucket-cors --bucket BUCKET --cors-configuration file://status-s3-cors.json`. For a non-AWS store, use its equivalent. The origin must be the real Pages origin, which differs from the default when the organisation uses a custom Pages domain: after enabling Pages, read the URL on the repository's Pages settings page and use its scheme and host (no path, no trailing slash). The page's own origin is also printed in the first-load error card, which helps when the rule is wrong.
+- The bucket still needs anonymous read on `status.json`, as in the policy below. The Pages site is public, so `status.json` is public either way; see the sanitising notes in section 5.
+
+**Hosting option B: S3 only.** Leave the meta tag at its default, leave `STATUS_S3_UPLOAD_DASHBOARD` enabled, and the exporter uploads `index.html` next to `status.json`. Page and data share an origin, so no CORS rule is needed. The dashboard is at `https://<endpoint>/<bucket>/<prefix>/index.html`, or wherever the bucket's website or CDN endpoint points. This is the zero-setup fallback.
+
+Anonymous read, for either option:
 
 ```json
 {
@@ -268,12 +307,28 @@ Bucket setup: the page and `status.json` are served from the same bucket and pre
 }
 ```
 
-The upload credentials need only `s3:PutObject` on that prefix. The dashboard is then at `https://<endpoint>/<bucket>/<prefix>/index.html`, or wherever the bucket's website or CDN endpoint points.
+The upload credentials need only `s3:PutObject` on that prefix.
 
 Not used for live status, and why:
 
 - **OSDF/Pelican** caches objects by name, so an overwritten `status.json` would be served stale.
 - **The CVMFS repository itself** only changes at publish time and takes minutes to propagate.
+
+### 6.4 Size and transfer cost
+
+`status.json` measured on the 30-day demo data set (958 runs, 588 list entries):
+
+| State | Raw | gzip -9 |
+|---|---|---|
+| running | 24.8 KB | 5.0 KB |
+| idle | 22.5 KB | 4.4 KB |
+| stuck | 24.8 KB | 5.0 KB |
+
+The largest sections are `recent_changes` (6.8 KB), `recent` (5.1 KB), `stats` (4.8 KB), `runs` (3.3 KB) and `failing` (2.7 KB). Every list is capped (25 recent, 10 next, 15 runs, 20 failing, 30 days) and error strings are cut to 200 characters, so the file does not grow with history. A pessimistic worst case (every capped list full, every error at 200 characters) is about 40 KB raw, about 8 KB gzipped, which downloads in well under a second on any connection.
+
+So file size does not justify a loading state. The loading skeleton and the first-load error state exist because the first request now goes to a different host, and the likely failures (CORS rule missing or wrong origin, bucket unreachable, wrong URL configured) would otherwise leave the page blank. They are for cross-origin failures, not for size.
+
+One open tab polling every 30 seconds would fetch about 72 MB per day uncompressed. Three measures cut that: gzip on upload (about 5x smaller), conditional requests that return `304` with no body while the object is unchanged, and no polling while the tab is hidden.
 
 ## 7. Deployment
 
@@ -284,7 +339,18 @@ Not used for live status, and why:
 5. Install and enable `cvmfs-singularity-sync-status.service` and `.timer`.
 6. Check with `cvmfs-sync-status show` on the node, and `systemctl status cvmfs-singularity-sync-status` for upload errors.
 
-Security summary: no listening sockets on the sync node; S3 credentials live only in the exporter's environment file; viewers get static files with no API or query parameters; published fields are an allow-list with error text scrubbed.
+One-time steps for GitHub Pages hosting (option A), once the workflow is merged:
+
+1. Repository Settings, Pages: set the source to "GitHub Actions". Pages is not enabled for this repository by default.
+2. Repository Settings, Secrets and variables, Actions, Variables: set `STATUS_JSON_URL` to the public `https` URL of `status.json`.
+3. Apply `status-s3-cors.json` to the bucket, with the origin set to the real Pages origin (the URL shown on the Pages settings page).
+4. On the sync node, set `STATUS_S3_UPLOAD_DASHBOARD=0` in `/etc/cvmfs-singularity-sync/status-s3.env`.
+5. Run the "Status dashboard (GitHub Pages)" workflow once (Actions tab, "Run workflow"), or push a change under `status/`.
+6. Open the Pages URL and check that data appears. If the first-load error card shows, compare the origin it prints with the bucket's CORS rule.
+
+Upgrade order: when a change adds fields to `status.json`, deploy the new exporter to the node before the page that uses them (section 6.2, schema version skew).
+
+Security summary: no listening sockets on the sync node; S3 credentials live only in the exporter's environment file; viewers get static files with no API or query parameters, and the data URL is fixed at build time (no query-string override); the CORS rule allows read-only methods from one origin; the workflow gets the URL through `env:` and has minimal permissions; published fields are an allow-list with error text scrubbed.
 
 ## 8. Trying it locally
 
@@ -295,9 +361,16 @@ python3 status/demo_data.py --db /tmp/demo.sqlite --state running   # or idle, s
 python3 -m http.server -d /tmp/public 8000                         # open http://localhost:8000/
 ```
 
+This is the S3-only layout: the page finds `status.json` next to itself. To try the cross-origin setup, point the exporter at a local S3 server (for example moto, via `STATUS_S3_ENDPOINT`) with a CORS rule that includes the local origin, export with `--no-dashboard-upload`, then build and serve the page:
+
+```
+python3 status/build_pages.py --allow-http --data-url http://127.0.0.1:5055/BUCKET/PREFIX/status.json --out /tmp/site
+python3 -m http.server -d /tmp/site 8000
+```
+
 `demo_data.py` replays 30 days of simulated runs through the real recorder API, using names from `docker_images.txt`. All of its data is simulated.
 
-Tests: `python3 -m unittest discover -s tests -v` (needs `requests furl sqlitedict` for the sync integration test and `boto3 moto` for the S3 tests; each is skipped if missing). CI runs them in `.github/workflows/status-tests.yml`.
+Tests: `python3 -m unittest discover -s tests -v` (needs `requests furl sqlitedict` for the sync integration test and `boto3 moto` for the S3 tests; each is skipped if missing; the dashboard tests need Node). CI runs them in `.github/workflows/status-tests.yml`.
 
 ## 9. Alternatives considered
 
@@ -307,10 +380,11 @@ Tests: `python3 -m unittest discover -s tests -v` (needs `requests furl sqlitedi
 | A web app on the node | Needs an inbound listener, which is what we wanted to avoid. |
 | Prometheus only | Good for alerting, poor at "which image" and "last N images" (high-cardinality labels). A textfile-collector add-on remains possible. |
 | Upload from the sync process | Puts network I/O and credentials in the sync, and nothing reports when the sync is hung or dead. |
-| GitHub Pages or a git branch as transport | Pages build limits and `raw.githubusercontent.com` caching make it laggy, and it would need a write credential on the internal node. |
+| GitHub Pages or a git branch as transport for the data | Pages build limits and `raw.githubusercontent.com` caching make it laggy, and it would need a write credential on the internal node. (Pages is used only for the static page, which changes rarely.) |
+| Page and data both in S3 only | Still supported (option B), but it ties the page to the bucket and needs a manual upload of each page change. |
 
 ## 10. Open questions
 
-1. Which S3 provider and bucket, and should the page be fully public or behind the provider's access controls?
+1. Which S3 provider and bucket, and should the data be fully public or behind the provider's access controls? (Pages hosting assumes a public `status.json`.)
 2. Is `node_exporter` (or another collector) on the sync node, for alerts such as "no completed run in 6 hours" or "possibly stuck"?
 3. Are 3 days of per-check rows and one year of builds and failures the right retention windows?

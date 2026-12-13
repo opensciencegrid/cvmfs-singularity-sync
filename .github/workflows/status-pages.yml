@@ -1,0 +1,59 @@
+name: Status dashboard (GitHub Pages)
+# Publishes status/index.html to GitHub Pages. The page fetches status.json from
+# the URL in the repository variable STATUS_JSON_URL (an S3 bucket).
+on:
+  push:
+    branches: [master]
+    paths: ['status/index.html', 'status/build_pages.py', '.github/workflows/status-pages.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      configured: ${{ steps.check.outputs.configured }}
+    steps:
+      - name: Check STATUS_JSON_URL
+        id: check
+        env:
+          STATUS_JSON_URL: ${{ vars.STATUS_JSON_URL }}
+        run: |
+          if [ -z "$STATUS_JSON_URL" ]; then
+            echo "::notice::Repository variable STATUS_JSON_URL is not set; skipping the Pages build and deploy."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v6
+        if: steps.check.outputs.configured == 'true'
+      - uses: actions/configure-pages@v5
+        if: steps.check.outputs.configured == 'true'
+      - name: Build the page
+        if: steps.check.outputs.configured == 'true'
+        env:
+          STATUS_JSON_URL: ${{ vars.STATUS_JSON_URL }}
+        run: python3 status/build_pages.py --data-url "$STATUS_JSON_URL" --out _site
+      - uses: actions/upload-pages-artifact@v4
+        if: steps.check.outputs.configured == 'true'
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    if: needs.build.outputs.configured == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

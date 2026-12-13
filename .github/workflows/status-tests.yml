@@ -2,10 +2,10 @@ name: Status interface tests
 on:
   push:
     paths: ['sync_status.py', 'cvmfs-sync-status', 'cvmfs-singularity-sync', 'status/**', 'tests/**',
-            '.github/workflows/status-tests.yml']
+            'status-s3-cors.json', '.github/workflows/status-tests.yml']
   pull_request:
     paths: ['sync_status.py', 'cvmfs-sync-status', 'cvmfs-singularity-sync', 'status/**', 'tests/**',
-            '.github/workflows/status-tests.yml']
+            'status-s3-cors.json', '.github/workflows/status-tests.yml']
 
 jobs:
   test:
