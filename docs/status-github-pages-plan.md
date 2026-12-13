@@ -26,7 +26,7 @@ Largest sections: `recent_changes` 6.8 KB, `recent` 5.1 KB, `stats` 4.8 KB, `run
 
 **Conclusion on a loading state:** size alone does not need one, but GitHub Pages hosting does. The first request now goes to another host, and the likely failures (CORS rule missing, bucket unreachable, wrong URL configured) leave the page blank today. So: a light loading skeleton, and a clear first-load error state that names the cause.
 
-**Transfer cost.** One open tab polls every 30 seconds. Uncompressed that is about 72 MB per tab per day. Three cheap measures cut this a lot: gzip on upload (5x), conditional requests that return 304 when the object has not changed, and no polling while the tab is hidden.
+**Transfer cost.** One open tab polls every 30 seconds. Uncompressed that is about 72 MB per tab per day. Three cheap measures cut this a lot: gzip on upload (5x), conditional requests that can return 304 when the object has not changed (at most about half of the polls, because `generated_at` changes on every export), and no polling while the tab is hidden.
 
 **Version skew.** The page now deploys from `master` while the exporter runs whatever version is installed on the node. The page must cope with a `schema` number it does not know.
 
@@ -131,13 +131,13 @@ Owns: `status/index.html`, new `tests/test_dashboard.py`.
 
 Owns: `cvmfs-sync-status`, `status-s3.env.example`, new `status-s3-cors.json`, `tests/test_sync_status.py`.
 
-1. Implement the two options in 3.3. When gzip is on, use `gzip.compress(data, mtime=0)` so identical content gives identical bytes. Keep the existing behaviour:
+1. Implement the two options in 3.3. When gzip is on, use `gzip.compress(data, mtime=0)` so a given JSON always compresses to the same bytes (every export still has new content, because `generated_at` changes). Keep the existing behaviour:
    - atomic local write;
    - `index.html` uploaded only when changed (but never with `--no-dashboard-upload`);
    - daily prune;
    - exit code 1 on S3 failure with local files still written.
 2. Parse the boolean environment variables in one helper. Unknown values are an error with a clear message.
-3. `status-s3.env.example`: document both variables. Set `STATUS_S3_UPLOAD_DASHBOARD=0` with a comment that the page is served from GitHub Pages and that the bucket needs `status-s3-cors.json`.
+3. `status-s3.env.example`: document both variables. Leave `STATUS_S3_UPLOAD_DASHBOARD=0` commented out, with a note to set it to 0 once the Pages site is live and the bucket has `status-s3-cors.json`.
 4. Add `status-s3-cors.json` exactly as in 3.4.
 5. Tests in `CliTest` with `mock_aws`:
    - by default the object has `ContentEncoding == 'gzip'` and decompresses to the local file's bytes;
@@ -151,7 +151,7 @@ Owns: `cvmfs-sync-status`, `status-s3.env.example`, new `status-s3-cors.json`, `
 
 Owns: new `status/build_pages.py`, new `tests/test_build_pages.py`, new `.github/workflows/status-pages.yml`, `.github/workflows/status-tests.yml`, `docs/status-interface-design.md`, `README.md`.
 
-1. `status/build_pages.py` per 3.2, standard library only, with clear errors and non-zero exit codes. It also writes an empty `.nojekyll`.
+1. `status/build_pages.py` per 3.2, standard library only, with clear errors and non-zero exit codes.
 2. `tests/test_build_pages.py`. Check that it:
    - injects the URL;
    - HTML-escapes quotes and ampersands;
@@ -160,7 +160,7 @@ Owns: new `status/build_pages.py`, new `tests/test_build_pages.py`, new `.github
    - leaves the rest of the page byte-for-byte unchanged.
 3. `.github/workflows/status-pages.yml`, named "Status dashboard (GitHub Pages)":
    - Trigger on push to `master` touching `status/index.html`, `status/build_pages.py` or the workflow itself, plus `workflow_dispatch`.
-   - Permissions: `contents: read`, `pages: write`, `id-token: write`. Concurrency group `pages`, with `cancel-in-progress: false`.
+   - Permissions: `contents: read` at the top level, `pages: read` on the build job, `pages: write` and `id-token: write` on the deploy job only. Concurrency group `pages`, with `cancel-in-progress: false`.
    - Build job: check out; if `vars.STATUS_JSON_URL` is empty, emit a `::notice::` and skip the remaining steps (the run must succeed, not fail); otherwise run the build script. Pass the variable through `env:`, never by expanding `${{ }}` inside `run:`. Then upload the Pages artifact.
    - Deploy job: environment `github-pages`, using the deploy action.
    - Look up the current major versions of `actions/checkout`, `actions/configure-pages`, `actions/upload-pages-artifact` and `actions/deploy-pages` with Context7. If that fails, use `@v4`, `@v5`, `@v3` and `@v4` and say so in your report.
@@ -168,7 +168,7 @@ Owns: new `status/build_pages.py`, new `tests/test_build_pages.py`, new `.github
 5. Docs. `docs/status-interface-design.md`:
    - rewrite the transport and presentation sections for GitHub Pages plus S3 data;
    - cover the CORS rule and origin check, gzip and 304 caching, no polling while hidden, the size table from section 2, and the loading and error states;
-   - describe the schema version-skew rule (the page warns on a newer schema; the exporter is upgraded before any page that depends on new fields);
+   - describe the schema version-skew rule (the page warns on a newer schema; for a schema bump, deploy a page that handles both versions first, then upgrade the exporter);
    - keep S3-only hosting as an alternative;
    - add the one-time admin steps from section 6.
 
@@ -196,5 +196,5 @@ One-time admin steps once merged:
 1. Repository Settings, Pages: set the source to "GitHub Actions".
 2. Repository Settings, Secrets and variables, Actions, Variables: set `STATUS_JSON_URL` to the public `https` URL of `status.json`.
 3. Apply `status-s3-cors.json` to the bucket, with the origin set to the real Pages origin (check the URL shown on the Pages settings page).
-4. On the sync node, set `STATUS_S3_UPLOAD_DASHBOARD=0` in `/etc/cvmfs-singularity-sync/status-s3.env`.
-5. Run the "Status dashboard (GitHub Pages)" workflow once, or push a change to `status/`.
+4. Run the "Status dashboard (GitHub Pages)" workflow once from the Actions tab, or push a change to `status/index.html`, `status/build_pages.py` or the workflow file (the path filter covers only those).
+5. Once the Pages site is live, set `STATUS_S3_UPLOAD_DASHBOARD=0` in `/etc/cvmfs-singularity-sync/status-s3.env`, and delete the old page from the bucket (`aws s3 rm s3://BUCKET/PREFIX/index.html`), since it would otherwise stay there frozen and keep being served.

@@ -3,7 +3,7 @@
 
 Copies status/index.html to OUT/index.html with the content of the
 <meta name="cvmfs-sync-status-url"> tag replaced by the (HTML-escaped) URL of
-status.json, and writes an empty OUT/.nojekyll. Standard library only.
+status.json. Standard library only.
 """
 import argparse
 import html
@@ -56,8 +56,6 @@ def build(data_url, source, out, allow_http=False):
         os.makedirs(out, exist_ok=True)
         with open(os.path.join(out, 'index.html'), 'wb') as f:
             f.write(result)
-        with open(os.path.join(out, '.nojekyll'), 'wb'):
-            pass
     except OSError as e:
         raise BuildError('cannot write to %s: %s' % (out, e))
 

@@ -313,6 +313,13 @@ def s3_put(client, bucket, key, body, content_type, cache_control, acl=None, con
 
 
 def cmd_export(args):
+    # Check the settings first, so a bad value changes nothing.
+    try:
+        use_gzip = resolve_bool(args.gzip, 'STATUS_S3_GZIP', True)
+        upload_dashboard = resolve_bool(args.upload_dashboard, 'STATUS_S3_UPLOAD_DASHBOARD', True)
+    except ValueError as exc:
+        print("cvmfs-sync-status export: error: %s" % exc, file=sys.stderr)
+        return 2
     os.makedirs(args.out, exist_ok=True)
     snap = snapshot_from(args)
     status_bytes = (json.dumps(snap, separators=(',', ':')) + '\n').encode('utf-8')
@@ -326,13 +333,21 @@ def cmd_export(args):
         if not os.path.exists(local_index) or open(local_index, 'rb').read() != dashboard:
             write_atomic(local_index, dashboard)
 
+    if not upload_dashboard:
+        # Forget the upload record, so that switching dashboard uploads back on
+        # always publishes index.html again, even if it was removed from the bucket.
+        try:
+            os.unlink(os.path.join(args.out, '.index.html.uploaded'))
+        except FileNotFoundError:
+            pass
+
     rc = 0
     if args.s3_bucket:
         prefix = args.s3_prefix.strip('/')
         prefix = prefix + '/' if prefix else ''
         client = s3_client(args.s3_endpoint, args.s3_region)
         try:
-            if args.gzip:
+            if use_gzip:
                 # mtime=0 keeps the bytes identical for identical content.
                 s3_put(client, args.s3_bucket, prefix + 'status.json', gzip.compress(status_bytes, mtime=0),
                        'application/json; charset=utf-8', 'no-cache, max-age=0', args.s3_acl,
@@ -340,7 +355,7 @@ def cmd_export(args):
             else:
                 s3_put(client, args.s3_bucket, prefix + 'status.json', status_bytes,
                        'application/json; charset=utf-8', 'no-cache, max-age=0', args.s3_acl)
-            if dashboard is not None and args.upload_dashboard:
+            if dashboard is not None and upload_dashboard:
                 # Re-upload the dashboard only when it changes.
                 marker = os.path.join(args.out, '.index.html.uploaded')
                 digest = hashlib.sha256(dashboard + (args.s3_bucket + prefix).encode()).hexdigest()
@@ -374,18 +389,23 @@ BOOL_TRUE = ('1', 'true', 'yes', 'on')
 BOOL_FALSE = ('0', 'false', 'no', 'off')
 
 
-def env_bool(parser, name, default):
-    """Read a boolean environment variable; unset or empty gives the default."""
+def resolve_bool(value, name, default):
+    """An explicit command-line value wins; otherwise read the environment variable.
+
+    Unset or empty gives the default; an unknown value raises ValueError naming the variable.
+    """
+    if value is not None:
+        return value
     raw = os.environ.get(name)
-    value = (raw or '').strip().lower()
-    if not value:
+    text = (raw or '').strip().lower()
+    if not text:
         return default
-    if value in BOOL_TRUE:
+    if text in BOOL_TRUE:
         return True
-    if value in BOOL_FALSE:
+    if text in BOOL_FALSE:
         return False
-    parser.error("invalid value %r for environment variable %s (use one of 1/0, true/false, yes/no, on/off)"
-                 % (raw, name))
+    raise ValueError("invalid value %r for environment variable %s (use one of 1/0, true/false, yes/no, on/off)"
+                     % (raw, name))
 
 
 def main(argv=None):
@@ -435,14 +455,14 @@ def main(argv=None):
                         "$STATUS_S3_GZIP=0 turns it off); the local file always stays plain")
     p.add_argument('--no-gzip', dest='gzip', action='store_false',
                    help="upload status.json uncompressed")
-    p.set_defaults(gzip=env_bool(parser, 'STATUS_S3_GZIP', True))
+    p.set_defaults(gzip=None)
     p.add_argument('--upload-dashboard', dest='upload_dashboard', action='store_true',
                    help="upload index.html to S3 when it changes (default)")
     p.add_argument('--no-dashboard-upload', dest='upload_dashboard', action='store_false',
                    help="never upload index.html to S3, for when the page is served from GitHub Pages "
                         "(env STATUS_S3_UPLOAD_DASHBOARD=0); the bucket then needs the CORS rule in "
                         "status-s3-cors.json")
-    p.set_defaults(upload_dashboard=env_bool(parser, 'STATUS_S3_UPLOAD_DASHBOARD', True))
+    p.set_defaults(upload_dashboard=None)
     p.add_argument('--no-prune', dest='prune', action='store_false',
                    help="skip the daily pruning of old rows")
 

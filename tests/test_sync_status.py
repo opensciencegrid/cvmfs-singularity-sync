@@ -693,11 +693,54 @@ class CliTest(Base):
             with self.subTest(name=name):
                 err = io.StringIO()
                 with mock.patch.dict(os.environ, {name: 'maybe'}), contextlib.redirect_stderr(err):
-                    with self.assertRaises(SystemExit) as cm:
-                        self.run_cli('export', '--out', os.path.join(self.tmp, 'public'))
-                self.assertEqual(cm.exception.code, 2)
+                    rc, _ = self.run_cli('export', '--out', os.path.join(self.tmp, 'public'))
+                self.assertEqual(rc, 2)
                 self.assertIn(name, err.getvalue())
                 self.assertIn("'maybe'", err.getvalue())
+
+    def test_bad_boolean_env_does_not_break_other_commands(self):
+        self.first_run()
+        env = {'STATUS_S3_GZIP': 'maybe', 'STATUS_S3_UPLOAD_DASHBOARD': 'perhaps'}
+        with mock.patch.dict(os.environ, env):
+            for args in (('show',), ('json',), ('recent',), ('runs',), ()):
+                with self.subTest(args=args):
+                    rc, out = self.run_cli(*args)
+                    self.assertEqual(rc, 0)
+                    self.assertTrue(out)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as cm:
+                self.cli.main(['--help'])
+            self.assertEqual(cm.exception.code, 0)
+
+    def test_export_flags_override_bad_env(self):
+        self.first_run()
+        out_dir = os.path.join(self.tmp, 'public')
+        env = {'STATUS_S3_GZIP': 'maybe', 'STATUS_S3_UPLOAD_DASHBOARD': 'maybe'}
+        with mock.patch.dict(os.environ, env):
+            rc, _ = self.run_cli('export', '--out', out_dir, '--no-prune', '--gzip', '--no-dashboard-upload')
+        self.assertEqual(rc, 0)
+
+    def test_export_dashboard_marker_removed_when_upload_disabled(self):
+        self.require_s3_libs()
+        import boto3
+        from moto import mock_aws
+        self.first_run()
+        out = os.path.join(self.tmp, 'public')
+        marker = os.path.join(out, '.index.html.uploaded')
+        env = {'AWS_ACCESS_KEY_ID': 'test', 'AWS_SECRET_ACCESS_KEY': 'test', 'AWS_DEFAULT_REGION': 'us-east-1'}
+        with mock.patch.dict(os.environ, env), mock_aws():
+            s3 = boto3.client('s3', region_name='us-east-1')
+            s3.create_bucket(Bucket='status')
+            base = ('export', '--out', out, '--s3-bucket', 'status', '--no-prune')
+            self.assertEqual(self.run_cli(*base)[0], 0)
+            self.assertTrue(os.path.exists(marker))
+            s3.delete_object(Bucket='status', Key='index.html')
+            self.assertEqual(self.run_cli(*base, '--no-dashboard-upload')[0], 0)
+            self.assertFalse(os.path.exists(marker))
+            # Switching back publishes the page again.
+            self.assertEqual(self.run_cli(*base)[0], 0)
+            keys = [o['Key'] for o in s3.list_objects_v2(Bucket='status')['Contents']]
+            self.assertIn('index.html', keys)
 
     def test_cors_file(self):
         with open(os.path.join(ROOT, 'status-s3-cors.json')) as fp:

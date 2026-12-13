@@ -984,47 +984,56 @@ function runsCard() {
 // ---------------------------------------------------------------- render
 
 function render() {
+  // Transactional: everything is built into detached nodes first (any throw leaves the page
+  // exactly as it was); the pill, title, repository name, content and banners are committed
+  // together only after the whole build has succeeded.
   const sync = snap.sync || {};
-  document.getElementById('repo').textContent = snap.repository || '';
-  document.getElementById('state-pill').replaceChildren(statePill(sync, snap.current));
-  document.title = (sync.state === 'running' && snap.current && snap.current.image
+  const pill = statePill(sync, snap.current);
+  const title = (sync.state === 'running' && snap.current && snap.current.image
     ? shortImage(snap.current.image) + ' · ' : '') + 'CVMFS Singularity Sync status';
-
-  const app = document.getElementById('app');
+  const repo = snap.repository || '';
+  let content;
   if (sync.state === 'unknown') {
-    app.replaceChildren(h('div', { class: 'card empty', text: 'No sync runs have been recorded yet.' }));
-    renderBanners();
-    return;
+    content = [h('div', { class: 'card empty', text: 'No sync runs have been recorded yet.' })];
+  } else {
+    const days = snap.stats.daily || [];
+    const statsTiles = h('div', { id: 'tiles' }, tiles());
+    const seg = h('div', { class: 'seg', role: 'group', 'aria-label': 'Statistics window' },
+      ['24h', '7d', '30d'].map(wn => h('button', {
+        type: 'button', 'aria-pressed': String(wn === statsWindow), text: wn === '24h' ? 'Last 24 hours' : wn === '7d' ? '7 days' : '30 days',
+        onclick: () => { statsWindow = wn; localStorage.setItem('statsWindow', wn); render(); },
+      })));
+    content = [
+      h('div', { class: 'grid' }, currentCard(sync, snap.current), runCard(sync)),
+      h('div', { class: 'grid', style: 'margin-top:16px' }, nextCard(), changesCard()),
+      h('div', { class: 'grid', style: 'margin-top:16px' }, failingCard(), recentCard()),
+      h('div', { class: 'section-title' }, h('span', { text: 'Statistics' }), seg),
+      statsTiles,
+      h('div', { class: 'grid', style: 'margin-top:16px' },
+        h('section', { class: 'card span-6 chart' },
+          h('h2', null, 'Images published per day', h('span', { class: 'aside', text: 'last 30 days, UTC' })),
+          h('div', { class: 'legend' },
+            h('span', null, h('i', { style: 'background:var(--series-1)' }), 'Built'),
+            h('span', null, h('i', { style: 'background:var(--series-2)' }), 'Linked to existing content')),
+          chartSlot(publishedChart, days), tableView(days)),
+        h('section', { class: 'card span-6 chart' },
+          h('h2', null, 'Median run duration per day', h('span', { class: 'aside', text: 'last 30 days, UTC' })),
+          h('div', { class: 'legend legend-spacer', style: 'visibility:hidden' }, h('span', null, '.')),
+          chartSlot(runTimeChart, days), tableView(days))),
+      h('div', { class: 'grid', style: 'margin-top:16px' }, slowestCard(), rebuiltCard(), newEntriesCard()),
+      h('div', { class: 'grid', style: 'margin-top:16px' }, runsCard())];
+    // Dry-run the charts while detached (this also proves the data can be drawn).
+    content.forEach(node => node.querySelectorAll('.chart-slot').forEach(el => el._draw()));
   }
-  const days = snap.stats.daily || [];
-  const statsTiles = h('div', { id: 'tiles' }, tiles());
-  const seg = h('div', { class: 'seg', role: 'group', 'aria-label': 'Statistics window' },
-    ['24h', '7d', '30d'].map(wn => h('button', {
-      type: 'button', 'aria-pressed': String(wn === statsWindow), text: wn === '24h' ? 'Last 24 hours' : wn === '7d' ? '7 days' : '30 days',
-      onclick: () => { statsWindow = wn; localStorage.setItem('statsWindow', wn); render(); },
-    })));
+  const banners = buildBanners();
 
-  app.replaceChildren(
-    h('div', { class: 'grid' }, currentCard(sync, snap.current), runCard(sync)),
-    h('div', { class: 'grid', style: 'margin-top:16px' }, nextCard(), changesCard()),
-    h('div', { class: 'grid', style: 'margin-top:16px' }, failingCard(), recentCard()),
-    h('div', { class: 'section-title' }, h('span', { text: 'Statistics' }), seg),
-    statsTiles,
-    h('div', { class: 'grid', style: 'margin-top:16px' },
-      h('section', { class: 'card span-6 chart' },
-        h('h2', null, 'Images published per day', h('span', { class: 'aside', text: 'last 30 days, UTC' })),
-        h('div', { class: 'legend' },
-          h('span', null, h('i', { style: 'background:var(--series-1)' }), 'Built'),
-          h('span', null, h('i', { style: 'background:var(--series-2)' }), 'Linked to existing content')),
-        chartSlot(publishedChart, days), tableView(days)),
-      h('section', { class: 'card span-6 chart' },
-        h('h2', null, 'Median run duration per day', h('span', { class: 'aside', text: 'last 30 days, UTC' })),
-        h('div', { class: 'legend legend-spacer', style: 'visibility:hidden' }, h('span', null, '.')),
-        chartSlot(runTimeChart, days), tableView(days))),
-    h('div', { class: 'grid', style: 'margin-top:16px' }, slowestCard(), rebuiltCard(), newEntriesCard()),
-    h('div', { class: 'grid', style: 'margin-top:16px' }, runsCard()));
-  drawCharts();
-  renderBanners();
+  document.getElementById('repo').textContent = repo;
+  document.getElementById('state-pill').replaceChildren(pill);
+  document.title = title;
+  document.getElementById('app').replaceChildren(...content);
+  commitBanners(banners);
+  // Redraw at the real width now that the slots are attached. The same code already ran above.
+  try { drawCharts(); } catch (e) { console.error(e); }
 }
 
 function chartSlot(draw, days) {
@@ -1046,7 +1055,7 @@ addEventListener('resize', () => {
   resizeTimer = setTimeout(() => { hideTip(); drawCharts(); }, 150);
 });
 
-function renderBanners() {
+function buildBanners() {
   const out = [];
   const gen = ts(snap && snap.generated_at);
   if (snap && lastFetchOk === false && lastFailure) {
@@ -1064,12 +1073,23 @@ function renderBanners() {
       h('span', null, h('strong', { text: 'Status data is stale. ' }),
         'It was last updated ' + fmtAgo(snap.generated_at) + '. The sync node or its status exporter may be down; the figures below were true at that time.')));
   }
-  document.getElementById('banners').replaceChildren(...out);
+  const meta = { updated: null, footer: null };
   if (gen) {
-    document.getElementById('updated').replaceChildren('Updated ', h('span', { title: fmtWhen(snap.generated_at) }, fmtAgo(snap.generated_at)));
-    document.getElementById('footer-meta').textContent = 'Data from ' + DATA_HOST + ' · schema ' + snap.schema + ', generated ' + fmtWhen(snap.generated_at);
+    meta.updated = ['Updated ', h('span', { title: fmtWhen(snap.generated_at) }, fmtAgo(snap.generated_at))];
+    meta.footer = 'Data from ' + DATA_HOST + ' · schema ' + snap.schema + ', generated ' + fmtWhen(snap.generated_at);
+  }
+  return { nodes: out, meta };
+}
+
+function commitBanners(b) {
+  document.getElementById('banners').replaceChildren(...b.nodes);
+  if (b.meta.updated) {
+    document.getElementById('updated').replaceChildren(...b.meta.updated);
+    document.getElementById('footer-meta').textContent = b.meta.footer;
   }
 }
+
+function renderBanners() { commitBanners(buildBanners()); }
 
 function tick() {
   document.querySelectorAll('[data-live]').forEach(updateLive);
@@ -1115,13 +1135,18 @@ const FAILURE_SHORT = {
   http: f => 'HTTP ' + f.status,
   network: () => 'network error or blocked by CORS',
   invalid: () => 'the response was not valid',
+  render: () => 'the data could not be displayed',
 };
 
 function failureSentence(f) {
   switch (f.kind) {
     case 'timeout': return 'The request timed out after ' + (FETCH_TIMEOUT_MS / 1000) + ' seconds without a complete answer.';
     case 'http': return 'The data host answered with HTTP ' + f.status + (f.statusText ? ' (' + f.statusText + ')' : '') + ', so the file is missing or not readable.';
-    case 'network': return 'The request failed before any answer arrived: the data host may be unreachable, or its CORS rule may not allow this page\'s origin (' + location.origin + ').';
+    case 'network': return 'No readable response from ' + DATA_HOST + ': the server may be unreachable, or its CORS rule may not allow this page\'s origin (' + location.origin + ').';
+    case 'render':
+      return typeof f.schema === 'number' && f.schema > SUPPORTED_SCHEMA
+        ? 'The data is in a newer format (schema ' + f.schema + ') than this page understands (schema ' + SUPPORTED_SCHEMA + '), so it could not be displayed. Reload the page to get the latest version.'
+        : 'The data arrived, but this page could not display it. It may be damaged or from an incompatible version.';
     default: return 'The response was not valid status data: it is not JSON or lacks the schema, sync or stats fields.';
   }
 }
@@ -1133,10 +1158,16 @@ function renderLoadError(f) {
   document.getElementById('app').setAttribute('aria-busy', 'false');
   setPill('Unavailable', 'critical');
   document.getElementById('updated').replaceChildren();
+  // A different failure kind updates the sentence in place, so a focused "Retry now" keeps focus.
+  const text = document.getElementById('load-error-text');
+  if (text) { text.textContent = failureSentence(f); updateRetry(); return; }
+  // Only the heading and the failure sentence are in the live region; the URL, the button and
+  // the per-second countdown stay outside it so they are not announced repeatedly.
   document.getElementById('app').replaceChildren(
-    h('section', { class: 'card load-error', role: 'alert' },
-      h('h2', { text: 'Could not load the sync status' }),
-      h('p', { text: failureSentence(f) }),
+    h('section', { class: 'card load-error' },
+      h('div', { role: 'alert' },
+        h('h2', { text: 'Could not load the sync status' }),
+        h('p', { id: 'load-error-text', text: failureSentence(f) })),
       h('div', { class: 'url', text: DATA_URL.href }),
       h('div', { class: 'actions' },
         h('button', { class: 'theme-btn', type: 'button', onclick: () => poll(true) }, 'Retry now'),
@@ -1203,15 +1234,18 @@ async function poll(force) {
     snap = data;
     try {
       render();
-      document.getElementById('app').setAttribute('aria-busy', 'false');
-      shownFailure = null;
-      lastFetchOk = true;
-      lastFailure = null;
     } catch (err) {
+      // render() is transactional, so the page still shows whatever it showed before.
+      console.error(err);
       snap = prev;
-      if (prev) { try { render(); } catch (e2) { /* keep whatever is on screen */ } }
-      throw new FetchFailure('invalid');
+      const failure = new FetchFailure('render');
+      failure.schema = data.schema;
+      throw failure;
     }
+    document.getElementById('app').setAttribute('aria-busy', 'false');
+    shownFailure = null;
+    lastFetchOk = true;
+    lastFailure = null;
   } catch (err) {
     lastFetchOk = false;
     lastFailure = err instanceof FetchFailure ? err : new FetchFailure('network');

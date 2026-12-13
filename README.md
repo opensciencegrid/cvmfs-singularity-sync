@@ -17,7 +17,10 @@ statistics) to a local SQLite database with `--status-db`. Read it on the node w
 - The dashboard page (`status/index.html`) is published to GitHub Pages by the
   "Status dashboard (GitHub Pages)" workflow and fetches `status.json` from the bucket.
   This needs the repository variable `STATUS_JSON_URL` and a CORS rule on the bucket
-  (`status-s3-cors.json`). Set `STATUS_S3_UPLOAD_DASHBOARD=0` on the node in this setup.
+  (`status-s3-cors.json`). Once the Pages site is live, set `STATUS_S3_UPLOAD_DASHBOARD=0` on the
+  node and delete the old copy of the page from the bucket, which would otherwise stay there
+  frozen at its last version and keep being served:
+  `aws s3 rm s3://BUCKET/PREFIX/index.html` (omit `PREFIX/` if you use no prefix).
 - Without Pages, leave the defaults and the exporter uploads the page to the bucket too.
 
 See [docs/status-interface-design.md](docs/status-interface-design.md) for the design and the

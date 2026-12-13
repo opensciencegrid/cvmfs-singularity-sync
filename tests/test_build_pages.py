@@ -1,6 +1,7 @@
 import contextlib
 import io
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -44,13 +45,6 @@ class BuildPagesTest(unittest.TestCase):
         expected = PAGE.replace(META, b'<meta name="cvmfs-sync-status-url" content="' +
                                 URL.encode() + b'">')
         self.assertEqual(self.result(), expected)
-
-    def test_writes_nojekyll(self):
-        self.write(PAGE)
-        self.run_main('--data-url', URL)
-        path = os.path.join(self.out, '.nojekyll')
-        self.assertTrue(os.path.exists(path))
-        self.assertEqual(os.path.getsize(path), 0)
 
     def test_escapes_quotes_and_ampersands(self):
         self.write(PAGE)
@@ -124,8 +118,8 @@ class BuildPagesTest(unittest.TestCase):
         real = os.path.join(ROOT, 'status', 'index.html')
         with open(real, 'rb') as f:
             page = f.read()
-        if page.count(b'cvmfs-sync-status-url') == 0:
-            self.skipTest('status/index.html does not contain the cvmfs-sync-status-url meta tag yet')
+        self.assertEqual(len(re.findall(rb'<meta\s[^>]*name="cvmfs-sync-status-url"', page)), 1,
+                         'status/index.html must contain exactly one cvmfs-sync-status-url meta tag')
         self.src = real
         rc, err = self.run_main('--data-url', URL)
         self.assertEqual(rc, 0, err)
