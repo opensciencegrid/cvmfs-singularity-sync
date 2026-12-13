@@ -19,6 +19,7 @@ import json
 import os
 import calendar
 import gzip
+import io
 import sys
 import tempfile
 import time
@@ -314,6 +315,17 @@ def s3_client(endpoint=None, region=None):
     return boto3.client('s3', endpoint_url=endpoint or None, region_name=region or None, config=config)
 
 
+def gzip_bytes(data):
+    """Gzip data with mtime 0, so identical content gives identical bytes (and ETag).
+
+    gzip.compress() accepts mtime only from Python 3.8, and the sync node runs 3.6.
+    """
+    buf = io.BytesIO()
+    with gzip.GzipFile(fileobj=buf, mode='wb', mtime=0) as fp:
+        fp.write(data)
+    return buf.getvalue()
+
+
 def s3_put(client, bucket, key, body, content_type, cache_control, acl=None, content_encoding=None):
     extra = {}
     if acl:
@@ -373,8 +385,7 @@ def cmd_export(args):
         try:
             def put_json(name, body):
                 if use_gzip:
-                    # mtime=0 keeps the bytes identical for identical content.
-                    s3_put(client, args.s3_bucket, prefix + name, gzip.compress(body, mtime=0),
+                    s3_put(client, args.s3_bucket, prefix + name, gzip_bytes(body),
                            'application/json; charset=utf-8', 'no-cache, max-age=0', args.s3_acl,
                            content_encoding='gzip')
                 else:

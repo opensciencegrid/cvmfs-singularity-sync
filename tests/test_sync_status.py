@@ -603,7 +603,7 @@ class EntriesTest(Base):
         self.assertGreater(images, 1200)
         raw = json.dumps(doc, separators=(',', ':')).encode()
         self.assertLess(len(raw), 600 * 1024)
-        self.assertLess(len(gzip.compress(raw, mtime=0)), 80 * 1024)
+        self.assertLess(len(gzip.compress(raw)), 80 * 1024)
         self.assertLess(elapsed, 3.0)
         self.assertEqual([e['n'] for e in doc['entries']], list(range(1, 589)))
 
@@ -721,7 +721,7 @@ class DashboardTest(unittest.TestCase):
         with tempfile.NamedTemporaryFile('w', suffix='.js', delete=False) as fp:
             fp.write(script)
         try:
-            result = subprocess.run([node, '--check', fp.name], capture_output=True, text=True)
+            result = subprocess.run([node, '--check', fp.name], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
         finally:
             os.unlink(fp.name)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -953,6 +953,14 @@ class CliTest(Base):
             from moto import mock_aws  # noqa: F401
         except ImportError as exc:
             self.skipTest('boto3/moto missing: %s' % exc)
+
+    def test_gzip_bytes(self):
+        # Needs no S3 libraries, so it also runs on the sync node (Python 3.6).
+        data = b'{"schema": 1}\n' * 100
+        out = self.cli.gzip_bytes(data)
+        self.assertEqual(gzip.decompress(out), data)
+        self.assertEqual(out, self.cli.gzip_bytes(data))  # same bytes, so the same ETag
+        self.assertEqual(out[4:8], b'\0\0\0\0')           # the header's mtime field
 
     def test_export_gzip_by_default(self):
         self.require_s3_libs()

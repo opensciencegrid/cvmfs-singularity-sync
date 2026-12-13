@@ -109,7 +109,7 @@ class BuildPagesTest(unittest.TestCase):
         self.write(b'<html></html>')
         p = subprocess.run([sys.executable, os.path.join(ROOT, 'status', 'build_pages.py'),
                             '--data-url', URL, '--source', self.src, '--out', self.out],
-                           capture_output=True, text=True)
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
         self.assertNotEqual(p.returncode, 0)
         self.assertEqual(p.stdout, '')
         self.assertIn('error', p.stderr)

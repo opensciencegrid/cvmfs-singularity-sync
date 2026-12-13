@@ -59,7 +59,7 @@ class DashboardPageTest(unittest.TestCase):
         with tempfile.NamedTemporaryFile('w', suffix='.js', delete=False, encoding='utf-8') as fp:
             fp.write(script_of(self.html))
         try:
-            result = subprocess.run([node, '--check', fp.name], capture_output=True, text=True)
+            result = subprocess.run([node, '--check', fp.name], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
         finally:
             os.unlink(fp.name)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -475,7 +475,7 @@ class DashboardPass3Test(unittest.TestCase):
         }
         prog = code + '\nconst cases = ' + __import__('json').dumps(cases) + ';\n' + \
             'const out = {}; for (const k of Object.keys(cases)) out[k] = failureCause(k).id;\nconsole.log(JSON.stringify(out));'
-        res = subprocess.run([node, '-e', prog], capture_output=True, text=True, timeout=30)
+        res = subprocess.run([node, '-e', prog], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=30)
         self.assertEqual(res.returncode, 0, res.stderr)
         got = __import__('json').loads(res.stdout)
         self.assertEqual(got, cases)
@@ -632,7 +632,7 @@ class DashboardChartsTest(unittest.TestCase):
         console.log(JSON.stringify({ p: [p.label, p.step, p.top, p.series], r: [r.label, r.step, r.top, r.last, r.series[0]],
           pe: pe.label, re: re.label, none: chartModel('published', [], '2025-03-01').top }));
         """
-        res = subprocess.run([node, '-e', prog], capture_output=True, text=True, timeout=30)
+        res = subprocess.run([node, '-e', prog], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=30)
         self.assertEqual(res.returncode, 0, res.stderr)
         got = __import__('json').loads(res.stdout)
         self.assertEqual(got['p'][0], 'Images published per day, last 30 days: 53 built and 34 linked in total, most on Mar 2 (71)')
@@ -681,7 +681,7 @@ class DashboardBehaviourTest(unittest.TestCase):
             function_body_text(s, 'function failingGroups(rows)'),
             function_body_text(s, 'function failingIds(rows)'),
         ]
-        res = subprocess.run([node, '-e', '\n'.join(parts) + '\n' + body], capture_output=True, text=True, timeout=30)
+        res = subprocess.run([node, '-e', '\n'.join(parts) + '\n' + body], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=30)
         self.assertEqual(res.returncode, 0, res.stderr)
         return __import__('json').loads(res.stdout)
 
