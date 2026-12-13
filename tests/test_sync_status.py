@@ -311,6 +311,53 @@ class RecorderTest(Base):
         self.assertEqual(failing[0]['last_error'], 'boom 2')
         self.assertIsNotNone(failing[0]['last_success_at'])
 
+    def _fail_run(self, entries, outcomes):
+        rec = self.recorder()
+        rec.start_run('list', entries)
+        for i, entry in enumerate(entries):
+            rec.entry(i)
+            self.image(rec, HUB + '/' + entry, outcomes[entry], error='err ' + entry)
+        rec.finish_run(1)
+        self.clock.tick(1000)
+
+    def test_failing_newest_first_never_succeeded_last_and_limit_keeps_newest(self):
+        names = ['org/img%02d:1' % i for i in range(6)]
+        # img00..img01 never succeed; img02..img05 succeed once, then start failing one run apart.
+        self._fail_run(names, {n: ('failed' if i < 2 else 'unchanged') for i, n in enumerate(names)})
+        for i in (2, 3, 4, 5):
+            self._fail_run(names, {n: ('failed' if (j < 2 or j <= i) else 'unchanged') for j, n in enumerate(names)})
+        snap = self.snapshot(failing_limit=20)
+        order = [f['image'].split('/')[-1] for f in snap['failing']]
+        # Failing since: img05 newest ... img02 oldest, then the never-succeeded img01, img00 (newest first).
+        self.assertEqual(order, ['img05:1', 'img04:1', 'img03:1', 'img02:1', 'img01:1', 'img00:1'])
+        self.assertEqual(snap['failing_total'], 6)
+        self.assertTrue(all(f['last_success_at'] for f in snap['failing'][:4]))
+        self.assertTrue(all(not f['last_success_at'] for f in snap['failing'][4:]))
+        # With a limit the newest failures survive and the never-succeeded group is cut first.
+        cut = self.snapshot(failing_limit=3)
+        self.assertEqual([f['image'].split('/')[-1] for f in cut['failing']], ['img05:1', 'img04:1', 'img03:1'])
+        self.assertEqual(cut['failing_total'], 6)
+
+    def test_idle_next_is_first_entries_of_latest_run(self):
+        self.first_run()
+        snap = self.snapshot(next_limit=2)
+        self.assertEqual(snap['sync']['state'], 'idle')
+        self.assertEqual(snap['next_basis'], 'last_run')
+        self.assertEqual(snap['next'], [{'entry': 'ubuntu:latest', 'kind': 'entry'},
+                                        {'entry': 'org/tool:*', 'kind': 'wildcard', 'last_tag_count': 2}])
+        self.assertEqual(snap['next_remaining_entries'], 3)
+        json.dumps(snap)
+
+    def test_running_next_has_no_basis(self):
+        self.first_run()
+        rec = self.recorder()
+        rec.start_run('list', ['ubuntu:latest', 'debian:stable'])
+        rec.entry(0)
+        rec.image_start(HUB + '/library/ubuntu:latest')
+        snap = self.snapshot()
+        self.assertNotIn('next_basis', snap)
+        self.assertEqual(snap['next'], [{'entry': 'debian:stable', 'kind': 'entry'}])
+
     def test_tag_listing_failure_streak_resets(self):
         glob = HUB + '/org/tool:*'
         for listing_works in (False, True, False):
@@ -526,8 +573,9 @@ class SyncIntegrationTest(Base):
         self.assertEqual([r['state'] for r in runs], ['completed'] * 3)
         self.assertTrue(all(r['cleanup_started_at'] for r in runs))
         snap = self.snapshot(now=runs[-1]['finished_at'])
-        self.assertEqual(snap['failing'][0]['image'], HUB + '/org/broken:1.0')
-        self.assertEqual(snap['failing'][0]['consecutive_failures'], 3)
+        by_image = {f['image']: f for f in snap['failing']}
+        self.assertEqual(by_image[HUB + '/org/broken:1.0']['consecutive_failures'], 3)
+        self.assertEqual(snap['failing'][-1]['image'], HUB + '/org/broken:1.0')  # never succeeded: last
 
     def test_without_status_db_nothing_is_written(self):
         argv = ['cvmfs-singularity-sync', '--images-file', self.listfile, '--rootfs', self.rootfs, '--no-token']

@@ -29,18 +29,31 @@
     --border: rgba(11, 11, 11, 0.10);
     --wash: rgba(11, 11, 11, 0.035);
     --series-1: #257de0;
-    --series-2: #f47230;
+    --series-2: #c9570f;
     --track: #cce3fd;
     --good: #0aac23;
     --warning: #fbb315;
     --serious: #f18a59;
     --critical: #dc3c3d;
-    --neutral: #a6a6a6;
+    --neutral: #858585;
     --warn-wash: #fff5dc;
     --crit-wash: #fdeded;
     --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
     --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    /* Type scale: seven UI steps plus one large numeral. Nothing else sets a font size. */
+    --fs-1: 11px;
+    --fs-2: 12px;
+    --fs-3: 13px;
+    --fs-4: 14px;
+    --fs-5: 16px;
+    --fs-6: 20px;
+    --fs-7: 26px;
+    --fs-hero: 52px;
+    /* Minimum size of anything you can press: 32px with a mouse, 44px on touch screens. */
+    --target: 32px;
   }
+  @media (pointer: coarse) { :root { --target: 44px; } }
+  @media (max-width: 760px) { :root { --fs-hero: 44px; } }
   @media (prefers-color-scheme: dark) {
     :root:where(:not([data-theme="light"])) {
       color-scheme: dark;
@@ -83,8 +96,13 @@
   body {
     background: var(--page);
     color: var(--ink);
-    font: 14px/1.45 var(--sans);
+    font: var(--fs-4)/1.45 var(--sans);
     -webkit-font-smoothing: antialiased;
+  }
+  :focus-visible { outline: 2px solid var(--series-1); outline-offset: 2px; }
+  .sr-only {
+    position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; border: 0;
+    overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap;
   }
   .wrap { max-width: 1360px; margin: 0 auto; padding: 20px 24px 40px; }
 
@@ -93,32 +111,35 @@
     display: flex; align-items: center; justify-content: space-between; gap: 16px;
     flex-wrap: wrap; margin-bottom: 16px;
   }
-  .title h1 { font-size: 20px; font-weight: 650; margin: 0; letter-spacing: -0.01em; }
-  .title .sub { color: var(--ink-2); font-size: 13px; }
-  .top-right { display: flex; align-items: center; gap: 12px; color: var(--ink-2); font-size: 13px; }
+  .title h1 { font-size: var(--fs-6); font-weight: 650; margin: 0; letter-spacing: -0.01em; }
+  .title .sub { color: var(--ink-2); font-size: var(--fs-3); }
+  .top-right { display: flex; align-items: center; gap: 12px; color: var(--ink-2); font-size: var(--fs-3); }
   .theme-btn {
-    font: inherit; font-size: 12px; color: var(--ink-2); background: transparent;
-    border: 1px solid var(--border); border-radius: 999px; padding: 3px 10px; cursor: pointer;
+    font: inherit; font-size: var(--fs-2); color: var(--ink-2); background: transparent;
+    border: 1px solid var(--border); border-radius: 999px; padding: 3px 12px; cursor: pointer;
+    min-height: var(--target);
   }
   .theme-btn:hover { background: var(--wash); }
 
   .pill {
     display: inline-flex; align-items: center; gap: 7px; padding: 4px 11px 4px 9px;
     border-radius: 999px; border: 1px solid var(--border); background: var(--surface);
-    font-weight: 600; font-size: 13px; color: var(--ink);
+    font-weight: 600; font-size: var(--fs-3); color: var(--ink);
   }
   .dot { width: 9px; height: 9px; border-radius: 50%; flex: none; display: inline-block; background: var(--neutral); }
   .dot.good { background: var(--good); }
   .dot.warning { background: var(--warning); }
   .dot.critical { background: var(--critical); }
-  .dot.pulse { box-shadow: 0 0 0 0 var(--good); animation: pulse 2s infinite; }
+  /* A few pulses after each data refresh (the pill is rebuilt on every refresh), then still. */
+  .dot.pulse { animation: pulse 2s ease-out 3; }
   @keyframes pulse {
-    0% { box-shadow: 0 0 0 0 rgba(10, 172, 35, 0.45); }
-    70% { box-shadow: 0 0 0 7px rgba(10, 172, 35, 0); }
-    100% { box-shadow: 0 0 0 0 rgba(10, 172, 35, 0); }
+    0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--good) 45%, transparent); }
+    70% { box-shadow: 0 0 0 7px color-mix(in srgb, var(--good) 0%, transparent); }
+    100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--good) 0%, transparent); }
   }
   @media (prefers-reduced-motion: reduce) { .dot.pulse { animation: none; } }
 
+  /* Live region for the stale-data and could-not-refresh banners. */
   .banner {
     display: flex; gap: 10px; align-items: flex-start; padding: 10px 14px; border-radius: 10px;
     margin-bottom: 16px; border: 1px solid var(--border); background: var(--warn-wash);
@@ -138,17 +159,21 @@
   .sk-block .sk-line { margin: 0; }
   @keyframes shimmer { 0% { background-position: 100% 0; } 100% { background-position: -100% 0; } }
   @media (prefers-reduced-motion: reduce) { .sk-line { animation: none; } }
-  .card.load-error { border-left: 4px solid var(--critical); }
-  .card.load-error h2 { font-size: 16px; font-weight: 650; color: var(--ink); margin-bottom: 8px; }
+  /* Same treatment as the banners: a tinted card, no coloured edge. */
+  .card.load-error { background: var(--crit-wash); border-radius: 10px; }
+  .card.load-error .alert-head { display: flex; gap: 10px; align-items: baseline; margin-bottom: 8px; }
+  .card.load-error h2 { font-size: var(--fs-5); font-weight: 650; color: var(--ink); margin: 0; }
   .card.load-error p { margin: 0 0 10px; max-width: 80ch; }
   .card.load-error .url {
-    font-family: var(--mono); font-size: 12.5px; overflow-wrap: anywhere; background: var(--wash);
+    font-family: var(--mono); font-size: var(--fs-2); overflow-wrap: anywhere; background: var(--wash);
     border-radius: 8px; padding: 8px 10px; margin: 0 0 12px;
   }
   .card.load-error .actions { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
   .card.load-error .theme-btn { color: var(--ink); padding: 5px 14px; }
 
   /* Grid */
+  #app > * + .grid, #app > * + .tiles { margin-top: 16px; }
+  #app > * + .section-head { margin-top: 28px; }
   .grid { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 16px; }
   .span-4 { grid-column: span 4; } .span-5 { grid-column: span 5; } .span-6 { grid-column: span 6; }
   .span-7 { grid-column: span 7; } .span-8 { grid-column: span 8; } .span-12 { grid-column: span 12; }
@@ -165,51 +190,55 @@
     background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
     padding: 18px 20px; min-width: 0;
   }
-  .card h2 {
-    font-size: 13px; font-weight: 600; color: var(--ink-2); margin: 0 0 12px;
-    display: flex; align-items: baseline; justify-content: space-between; gap: 8px;
+  /* Card title (h2 or h3) with its side note as a sibling, so headings read as the title only. */
+  .card-head {
+    display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin: 0 0 12px;
   }
-  .card h2 .aside { font-weight: 400; font-size: 12px; }
-  .section-title {
-    font-size: 15px; font-weight: 650; margin: 28px 0 12px;
+  .card-head h2, .card-head h3 { font-size: var(--fs-3); font-weight: 600; color: var(--ink-2); margin: 0; }
+  .card-head .aside { font-weight: 400; font-size: var(--fs-2); color: var(--ink-2); text-align: right; }
+  .section-head {
     display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    margin: 28px 0 12px;
   }
+  .section-head h2 { font-size: var(--fs-5); font-weight: 650; margin: 0; }
   .muted { color: var(--ink-2); }
-  .small { font-size: 12px; }
-  .mono { font-family: var(--mono); font-size: 12.5px; }
+  .small { font-size: var(--fs-2); }
+  .mono { font-family: var(--mono); font-size: var(--fs-2); }
   .num { font-variant-numeric: tabular-nums; }
+  .na { color: var(--ink-2); font-weight: 400; }
   .empty { color: var(--ink-2); padding: 8px 0; }
 
   /* Current image */
   .image-name {
-    font-family: var(--mono); font-size: 19px; font-weight: 600; line-height: 1.3;
+    font-family: var(--mono); font-size: var(--fs-6); font-weight: 600; line-height: 1.3;
     overflow-wrap: anywhere; word-break: normal; margin: 2px 0 4px;
   }
   .narrow-only { display: none; }
   @media (max-width: 760px) {
-    .image-name { font-size: 16px; }
-    .hero { font-size: 44px; }
+    .image-name { font-size: var(--fs-5); }
     .hero-row { gap: 14px 28px; }
     .opt { display: none; }
     .narrow-only { display: block; }
     .wide-only { display: none; }
-    .legend-spacer { display: none; }
     /* Image names wrap instead of being cut, since the tag is at the end. */
     td.img > div.name { white-space: normal; overflow-wrap: anywhere; }
     td.img > div.err {
       white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
     }
   }
-  .meta-line { color: var(--ink-2); font-size: 13px; }
+  .meta-line { color: var(--ink-2); font-size: var(--fs-3); }
   .meta-line > span + span::before { content: "·"; margin: 0 7px; color: var(--baseline); }
   .hero-row { display: flex; align-items: flex-end; gap: 28px; flex-wrap: wrap; margin: 18px 0 8px; }
-  .hero { font-size: 52px; font-weight: 600; line-height: 1; letter-spacing: -0.02em; }
-  .hero-caption { color: var(--ink-2); font-size: 13px; margin-top: 6px; }
-  .secondary-figure { font-size: 20px; font-weight: 600; }
+  .hero { font-size: var(--fs-hero); font-weight: 600; line-height: 1; letter-spacing: -0.02em; }
+  .hero-caption { color: var(--ink-2); font-size: var(--fs-3); margin-top: 6px; }
+  .secondary-figure { font-size: var(--fs-6); font-weight: 600; }
+  .secondary-figure.lg { font-size: var(--fs-7); }
+  .fig-row { display: flex; gap: 12px 36px; flex-wrap: wrap; margin-top: 18px; }
+  .next-line { color: var(--ink-2); font-size: var(--fs-3); margin: 18px 0 0; max-width: 90ch; }
 
   .steps { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 14px; }
   .step {
-    display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ink-2);
+    display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs-2); color: var(--ink-2);
     padding: 3px 10px 3px 8px; border-radius: 999px; border: 1px solid var(--border);
   }
   .step .dot { width: 7px; height: 7px; background: transparent; border: 1.5px solid var(--baseline); }
@@ -221,29 +250,35 @@
   .meter > div { height: 100%; border-radius: 999px; background: var(--series-1); }
   .meter.warning > div { background: var(--warning); }
   .meter.critical > div { background: var(--critical); }
-  .meter-label { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 12px; font-size: 12px; color: var(--ink-2); margin-top: 6px; }
+  .meter-label { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 12px; font-size: var(--fs-2); color: var(--ink-2); margin-top: 6px; }
   .meter-label > span:last-child { white-space: nowrap; }
 
   .counts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 16px; margin-top: 16px; }
-  .count .v { font-size: 22px; font-weight: 600; }
-  .count .l { font-size: 12px; color: var(--ink-2); display: flex; align-items: flex-start; gap: 6px; }
+  .count .v { font-size: var(--fs-6); font-weight: 600; }
+  .count .l { font-size: var(--fs-2); color: var(--ink-2); display: flex; align-items: flex-start; gap: 6px; }
   .count .l .mark { margin-top: 3px; }
 
   /* Lists and tables */
   table { width: 100%; border-collapse: collapse; }
   th {
-    text-align: left; font-weight: 500; font-size: 12px; color: var(--ink-2);
+    text-align: left; font-weight: 500; font-size: var(--fs-2); color: var(--ink-2);
     padding: 0 10px 8px 0; border-bottom: 1px solid var(--grid); white-space: nowrap;
+  }
+  /* Column headers that exist for screen readers only. */
+  thead.vh th { padding: 0; border: 0; height: 0; line-height: 0; overflow: hidden; }
+  th.group-head {
+    padding: 14px 0 6px; border-bottom: 0; white-space: normal; font-weight: 600;
   }
   td { padding: 7px 10px 7px 0; border-bottom: 1px solid var(--grid); vertical-align: top; }
   tr:last-child td { border-bottom: none; }
   td.r, th.r { text-align: right; }
   td.img { max-width: 0; width: 100%; }
-  td.img > div { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); font-size: 12.5px; }
+  td.img > div { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); font-size: var(--fs-2); }
   td.img .mark { margin-right: 6px; vertical-align: -1px; }
-  td.img > div.sub { font-family: var(--sans); font-size: 12px; color: var(--ink-2); margin-top: 2px; }
-  td.img > div.err { font-family: var(--sans); color: var(--ink-2); font-size: 12px; margin-top: 2px; }
-  .nowrap { white-space: nowrap; }
+  td.img > div.sub { font-family: var(--sans); font-size: var(--fs-2); color: var(--ink-2); margin-top: 2px; }
+  td.img > div.err { font-family: var(--sans); color: var(--ink-2); font-size: var(--fs-2); margin-top: 2px; }
+  .nowrap, .norec { white-space: nowrap; }
+  @media (max-width: 760px) { .norec { white-space: normal; width: 8.5em; } }
   .table-scroll { overflow-x: auto; }
 
   .outcome { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
@@ -268,63 +303,72 @@
   ol.next li:last-child { border-bottom: none; }
   ol.next li.group {
     counter-increment: none; display: block; border-bottom: none; padding: 10px 0 2px;
-    font-size: 12px; color: var(--ink-2);
+    font-size: var(--fs-2); color: var(--ink-2);
   }
   ol.next li.group:first-child { padding-top: 0; }
-  ol.next li.group .mono { font-size: 12px; color: var(--ink); }
+  ol.next li.group .mono { font-size: var(--fs-2); color: var(--ink); }
   ol.next li.group::before, ol.next li.more::before { content: ""; }
-  ol.next li.more { counter-increment: none; color: var(--ink-2); font-size: 12px; }
-  ol.next li::before { content: counter(n); color: var(--ink-2); font-size: 12px; width: 16px; text-align: right; flex: none; }
-  ol.next .name { font-family: var(--mono); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
+  ol.next li.more { counter-increment: none; color: var(--ink-2); font-size: var(--fs-2); }
+  ol.next li::before { content: counter(n); color: var(--ink-2); font-size: var(--fs-2); width: 16px; text-align: right; flex: none; }
+  ol.next .name { font-family: var(--mono); font-size: var(--fs-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
   .tag-chip {
-    font-size: 11px; color: var(--ink-2); border: 1px solid var(--border); border-radius: 999px;
+    font-size: var(--fs-1); color: var(--ink-2); border: 1px solid var(--border); border-radius: 999px;
     padding: 0 7px; white-space: nowrap; flex: none;
   }
 
   /* Stats */
   .seg { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--surface); }
   .seg button {
-    font: inherit; font-size: 12px; padding: 4px 12px; border: 0; background: transparent; color: var(--ink-2); cursor: pointer;
+    font: inherit; font-size: var(--fs-2); padding: 4px 12px; border: 0; background: transparent; color: var(--ink-2); cursor: pointer;
+    min-height: var(--target);
   }
   .seg button + button { border-left: 1px solid var(--border); }
   .seg button[aria-pressed="true"] { background: var(--wash); color: var(--ink); font-weight: 600; }
+  .seg button:focus-visible { outline-offset: -2px; }
   .tiles { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 16px; }
   @media (max-width: 1100px) { .tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
   @media (max-width: 560px) { .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-  .tile .l { font-size: 12px; color: var(--ink-2); }
-  .tile .v { font-size: 26px; font-weight: 600; margin-top: 4px; letter-spacing: -0.01em; }
-  .tile .s { font-size: 12px; color: var(--ink-2); margin-top: 2px; }
+  .tile .l { font-size: var(--fs-2); color: var(--ink-2); }
+  .tile .v { font-size: var(--fs-7); font-weight: 600; margin-top: 4px; letter-spacing: -0.01em; }
+  .tile .s { font-size: var(--fs-2); color: var(--ink-2); margin-top: 2px; }
 
   .chart svg { display: block; max-width: 100%; height: auto; overflow: visible; }
   .chart-slot { min-height: 220px; }
-  .chart text { fill: var(--ink-2); font-size: 11px; font-family: var(--sans); }
+  .chart text { fill: var(--ink-2); font-size: var(--fs-1); font-family: var(--sans); }
   .chart text.end-label { fill: var(--ink); font-weight: 600; }
-  .legend { display: flex; gap: 14px; font-size: 12px; color: var(--ink-2); margin-bottom: 6px; }
+  .chart .hit:focus-visible { outline: 2px solid var(--series-1); outline-offset: -2px; }
+  .chart-intro { margin-bottom: 6px; }
+  @media (min-width: 761px) { .chart-intro { min-height: 4.4em; } }
+  .legend { display: flex; gap: 14px; font-size: var(--fs-2); color: var(--ink-2); margin-bottom: 4px; }
   .legend span { display: inline-flex; align-items: center; gap: 6px; }
   .legend i { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
-  details.table-view { margin-top: 8px; font-size: 12px; color: var(--ink-2); }
-  details.table-view summary { cursor: pointer; }
-  details.table-view table { margin-top: 8px; font-size: 12px; }
+  .chart-note { font-size: var(--fs-2); color: var(--ink-2); margin: 0; max-width: 70ch; }
+  details.table-view { margin-top: 8px; font-size: var(--fs-2); color: var(--ink-2); }
+  details.table-view summary {
+    cursor: pointer; min-height: var(--target); padding: 7px 0; display: list-item;
+  }
+  @media (pointer: coarse) { details.table-view summary { padding: 13px 0; } }
+  details.table-view table { margin-top: 8px; font-size: var(--fs-2); }
   details.table-view td, details.table-view th { padding: 3px 10px 3px 0; }
 
   .barlist .row { display: grid; grid-template-columns: minmax(0, 1fr); gap: 3px; padding: 6px 0; }
-  .barlist .name { font-family: var(--mono); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .barlist .name { font-family: var(--mono); font-size: var(--fs-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .barlist .bar { display: flex; align-items: center; gap: 8px; }
   .barlist .bar > div { height: 8px; border-radius: 0 4px 4px 0; background: var(--series-1); min-width: 2px; }
-  .barlist .bar > span { font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .barlist .bar > span { font-size: var(--fs-2); font-variant-numeric: tabular-nums; white-space: nowrap; }
 
   .state-badge { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
 
   #tip {
     position: fixed; pointer-events: none; z-index: 10; background: var(--surface); color: var(--ink);
-    border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 12px;
+    border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: var(--fs-2);
     box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12); display: none; min-width: 120px;
   }
   #tip .t { font-weight: 600; margin-bottom: 4px; }
   #tip .r { display: flex; justify-content: space-between; gap: 14px; }
   #tip .r span:first-child { display: inline-flex; align-items: center; gap: 6px; color: var(--ink-2); }
 
-  footer { margin-top: 28px; color: var(--ink-2); font-size: 12px; display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  footer { margin-top: 28px; color: var(--ink-2); font-size: var(--fs-2); display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
   a { color: inherit; }
 </style>
 </head>
@@ -341,14 +385,14 @@
       <button class="theme-btn" id="theme" type="button" title="Switch colour theme">Theme: auto</button>
     </div>
   </header>
-  <div id="banners"></div>
+  <div id="banners" role="status"></div>
   <main id="app" aria-busy="true"></main>
   <footer>
     <span>Read-only view of the sync. Data refreshes every 30 seconds while this tab is visible.</span>
     <span id="footer-meta"></span>
   </footer>
 </div>
-<div id="tip" role="tooltip"></div>
+<div id="tip" aria-hidden="true"></div>
 
 <script>
 'use strict';
@@ -365,6 +409,7 @@ const OUTCOME = {
 };
 const PHASES = ['manifest', 'build', 'move', 'publish'];
 const PHASE_LABEL = { manifest: 'Manifest', build: 'Build', move: 'Move', publish: 'Publish' };
+const LINKED_NOTE = 'Linked: the content was already in CVMFS, often under another tag, so only the link was created or changed.';
 
 const DATA_URL = (() => {
   const meta = document.querySelector('meta[name="cvmfs-sync-status-url"]');
@@ -382,6 +427,9 @@ let lastAttempt = 0;
 let nextAt = null;           // ms timestamp of the next scheduled fetch, or null when paused
 let pollTimer = null;
 let statsWindow = localStorage.getItem('statsWindow') || '24h';
+let openKeys = new Set();    // data-key of the details elements that are open, read before each render
+let restoringFocus = false;  // true while focus is put back after a rebuild (no tooltip for that)
+const chartActive = {};      // chart key -> index of the bar that holds the roving tab stop
 
 // ---------------------------------------------------------------- helpers
 
@@ -401,6 +449,7 @@ function h(tag, props, ...children) {
     if (c === null || c === undefined || c === false) continue;
     el.append(c instanceof Node ? c : document.createTextNode(String(c)));
   }
+  markNone(el);
   return el;
 }
 
@@ -417,6 +466,17 @@ const nf = new Intl.NumberFormat();
 const NONE = 'n/a';
 const fmtNum = n => (n === null || n === undefined ? NONE : nf.format(n));
 
+// A cell whose whole text is "n/a" is drawn in the secondary ink so it does not read as a number.
+function markNone(el) {
+  const only = el.childNodes.length === 1 ? el.firstChild : null;
+  el.classList.toggle('na', !!only && only.nodeType === 3 && only.nodeValue === NONE);
+  if (!el.classList.length) el.removeAttribute('class');
+}
+
+// Time format, one rule for the whole page: under 48 hours a relative time ("5m ago",
+// "3h 10m ago"), from 48 hours on a date and time ("Dec 7, 14:05").
+const RELATIVE_LIMIT_S = 48 * 3600;
+
 function fmtDur(sec, short) {
   if (sec === null || sec === undefined || isNaN(sec)) return NONE;
   sec = Math.max(0, sec);
@@ -430,21 +490,26 @@ function fmtDur(sec, short) {
   return Math.floor(hr / 24) + 'd ' + (hr % 24) + 'h';
 }
 
+function fmtStamp(t) {
+  return new Date(t * 1000).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+}
+
 function fmtAgo(iso) {
   const t = ts(iso);
   if (t === null) return NONE;
   const d = now() - t;
   if (d < 45) return 'just now';
-  if (d < 2 * 86400) return fmtDur(d, true) + ' ago';
-  return new Date(t * 1000).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  if (d < RELATIVE_LIMIT_S) return fmtDur(d, true) + ' ago';
+  return fmtStamp(t);
 }
 
-function fmtSpan(sec) {
-  // Coarse duration for long spans: 40m, 7h, 12d.
-  if (sec === null || sec === undefined || isNaN(sec)) return NONE;
-  if (sec < 3600) return Math.max(1, Math.round(sec / 60)) + 'm';
-  if (sec < 48 * 3600) return Math.round(sec / 3600) + 'h';
-  return Math.round(sec / 86400) + 'd';
+function fmtFailingFor(iso) {
+  // How long something has been failing: hours and minutes under 48 hours, else "since Dec 7".
+  const t = ts(iso);
+  if (t === null) return NONE;
+  const d = now() - t;
+  if (d < RELATIVE_LIMIT_S) return fmtDur(Math.max(60, d), true);
+  return 'since ' + new Date(t * 1000).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 }
 
 function fmtWhen(iso) {
@@ -480,22 +545,34 @@ function imageTitle(img) {
   return img + '\n' + cvmfsPath(img);
 }
 
+// Text that ticks every second. Everything that depends on the current time is built with
+// live(), liveAgo() or liveFn(), so a section can be kept across refreshes without going stale.
 function live(kind, iso, fmt) {
-  // Text that ticks every second: kind 'since' (elapsed) or 'until' (countdown).
+  // kind 'since' (elapsed) or 'until' (countdown).
   const el = h('span', { 'data-live': kind, 'data-t': iso, 'data-fmt': fmt || '' });
   updateLive(el);
   return el;
 }
 
+function liveAgo(iso) { return live('since', iso, 'ago'); }
+
+function liveFn(fn, tag, props) {
+  const el = h(tag || 'span', Object.assign({ 'data-live': 'fn' }, props));
+  el._update = () => fn(el);
+  el._update();
+  return el;
+}
+
 function updateLive(el) {
+  if (el._update) { el._update(); return; }
   const t = ts(el.dataset.t);
-  if (t === null) { el.textContent = NONE; return; }
+  if (t === null) { el.textContent = NONE; markNone(el); return; }
   const fmt = el.dataset.fmt;
   if (el.dataset.live === 'since') {
     el.textContent = fmt === 'ago' ? fmtAgo(el.dataset.t) : fmtDur(now() - t);
   } else {
     const left = t - now();
-    el.textContent = left > 0 ? 'in ' + fmtDur(left) : 'any moment now';
+    el.textContent = left > 0 ? 'in ' + fmtDur(left) : 'due now';
   }
 }
 
@@ -503,24 +580,62 @@ function outcomeCell(outcome) {
   return h('span', { class: 'outcome' }, h('i', { class: 'mark ' + outcome, 'aria-hidden': 'true' }), OUTCOME[outcome] || outcome);
 }
 
+// Card title (h2, or h3 under the Statistics heading) with its side note as a sibling.
+function cardHead(level, title, aside) {
+  return h('div', { class: 'card-head' }, h('h' + level, { text: title }),
+    aside !== null && aside !== undefined && aside !== '' ? h('span', { class: 'aside' }, aside) : null);
+}
+
 // ---------------------------------------------------------------- tooltip
 
 const tip = document.getElementById('tip');
-function showTip(evt, title, rows) {
+let tipClear = null;   // un-highlights the bar that owns the tooltip
+let tipAt = null;      // where the tooltip is anchored: {mouse, x, y} or {el}
+
+function showTip(at, title, rows, clear) {
+  if (tipClear && tipClear !== clear) tipClear();
+  tipClear = clear || null;
+  tipAt = at;
   tip.replaceChildren(h('div', { class: 't', text: title }),
     ...rows.map(([k, v, swatch]) => h('div', { class: 'r' },
       h('span', null, swatch ? h('i', { class: 'mark', style: 'border-radius:3px;background:' + swatch }) : null, k),
       h('span', { class: 'num', text: v }))));
   tip.style.display = 'block';
+  positionTip();
+}
+
+function positionTip() {
+  if (!tipAt) return;
   const r = tip.getBoundingClientRect();
   let x, y;
-  if (evt.clientX !== undefined && evt.type.startsWith('mouse')) { x = evt.clientX + 14; y = evt.clientY - r.height - 10; }
-  else { const b = evt.target.getBoundingClientRect(); x = b.right + 8; y = b.top; }
+  if (tipAt.mouse) { x = tipAt.x + 14; y = tipAt.y - r.height - 10; }
+  else { const b = tipAt.el.getBoundingClientRect(); x = b.right + 8; y = b.top; }
   if (x + r.width > innerWidth - 8) x = Math.max(8, x - r.width - 28);
-  if (y < 8) y = 8;
+  y = Math.max(8, Math.min(y, innerHeight - r.height - 8));
   tip.style.left = x + 'px'; tip.style.top = y + 'px';
 }
-function hideTip() { tip.style.display = 'none'; }
+
+function hideTip() {
+  tip.style.display = 'none';
+  const clear = tipClear;
+  tipClear = null; tipAt = null;
+  if (clear) clear();
+}
+
+function hideTipFor(clear) { if (tipClear === clear) hideTip(); }
+
+function tipVisible() { return tip.style.display === 'block'; }
+
+// Escape closes the tooltip; a tap or click anywhere that is not a chart bar closes a tooltip
+// that a tap left open.
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && tipVisible()) hideTip(); });
+document.addEventListener('pointerdown', e => {
+  if (tipVisible() && !(e.target.closest && e.target.closest('.hit'))) hideTip();
+}, true);
+addEventListener('scroll', () => {
+  if (!tipVisible()) return;
+  if (tipAt && tipAt.el) positionTip(); else hideTip();
+}, { passive: true });
 
 // ---------------------------------------------------------------- sections
 
@@ -539,7 +654,7 @@ function statePill(sync, current) {
 
 function phaseSteps(phase) {
   const idx = PHASES.indexOf(phase);
-  return h('div', { class: 'steps', 'aria-label': 'Processing phases' },
+  return h('div', { class: 'steps', role: 'group', 'aria-label': 'Processing phases' },
     PHASES.map((p, i) => h('span', { class: 'step' + (i < idx ? ' done' : i === idx ? ' now' : '') },
       h('i', { class: 'dot', 'aria-hidden': 'true' }), PHASE_LABEL[p])));
 }
@@ -547,20 +662,33 @@ function phaseSteps(phase) {
 function comparisonMeter(cur) {
   const prev = cur.previous_build;
   if (!prev || !prev.build_s || cur.phase !== 'build') return null;
-  const elapsed = now() - ts(cur.phase_started_at);
-  const ratio = elapsed / prev.build_s;
-  const meter = h('div', { class: 'meter' + (ratio > 1 || cur.possibly_stuck ? ' warning' : ''), 'data-meter': '1' },
-    h('div', { style: 'width:' + Math.min(100, ratio * 100).toFixed(1) + '%' }));
-  const label = ratio <= 1
-    ? Math.round(ratio * 100) + '% of the last build of this ' + prev.basis
-    : (ratio).toFixed(1) + '× the last build of this ' + prev.basis;
+  const ratioNow = () => (now() - ts(cur.phase_started_at)) / prev.build_s;
+  const bar = h('div');
+  const meter = liveFn(el => {
+    const ratio = ratioNow();
+    bar.style.width = Math.min(100, ratio * 100).toFixed(1) + '%';
+    el.classList.toggle('warning', ratio > 1 || !!cur.possibly_stuck);
+  }, 'div', { class: 'meter' });
+  meter.append(bar);
+  const label = liveFn(el => {
+    const ratio = ratioNow();
+    el.textContent = ratio <= 1
+      ? Math.round(ratio * 100) + '% of the last build of this ' + prev.basis
+      : (ratio).toFixed(1) + '× the last build of this ' + prev.basis;
+  });
   return h('div', { style: 'margin-top:14px' }, meter,
-    h('div', { class: 'meter-label' },
-      h('span', { text: label }),
-      h('span', null, 'last build ', h('strong', { text: fmtDur(prev.build_s) }), ', ', fmtAgo(prev.finished_at))));
+    h('div', { class: 'meter-label' }, label,
+      h('span', null, 'last build ', h('strong', { text: fmtDur(prev.build_s) }), ', ', liveAgo(prev.finished_at))));
+}
+
+function countCell(label, value, mark) {
+  return h('div', { class: 'count' },
+    h('div', { class: 'v', text: fmtNum(value) }),
+    h('div', { class: 'l' }, mark ? h('i', { class: 'mark ' + mark, 'aria-hidden': 'true' }) : null, label));
 }
 
 function currentCard(sync, cur) {
+  if (sync.state !== 'running' && sync.state !== 'cleanup') return idleCard(sync);
   const card = h('section', { class: 'card span-8', 'aria-label': 'Current activity' });
 
   if (sync.state === 'running' && cur && cur.image) {
@@ -570,8 +698,12 @@ function currentCard(sync, cur) {
     if (cur.compressed_bytes) metas.push(h('span', { text: fmtBytes(cur.compressed_bytes) + ' compressed' }));
     if (cur.attempt > 1) metas.push(h('span', { text: 'attempt ' + cur.attempt + ' of ' + cur.max_attempts }));
 
+    // The total is only shown when it adds something: when the image spent more than a minute
+    // before the current phase began.
+    const sincePhase = ts(cur.phase_started_at), sinceStart = ts(cur.started_at);
+    const showTotal = sincePhase !== null && sinceStart !== null && sincePhase - sinceStart > 60;
     card.append(
-      h('h2', null, 'Current image', h('span', { class: 'aside', text: 'entry ' + cur.entry_index + ' of ' + sync.progress.entries_total })),
+      cardHead(2, 'Current image', 'entry ' + cur.entry_index + ' of ' + sync.progress.entries_total),
       h('div', { class: 'image-name', title: imageTitle(cur.image), text: shortImage(cur.image) }),
       h('div', { class: 'meta-line' }, metas),
       phaseSteps(cur.phase),
@@ -579,9 +711,9 @@ function currentCard(sync, cur) {
         h('div', null,
           h('div', { class: 'hero' }, cur.phase_started_at ? live('since', cur.phase_started_at) : live('since', cur.started_at)),
           h('div', { class: 'hero-caption', text: cur.phase ? 'in the ' + PHASE_LABEL[cur.phase].toLowerCase() + ' phase' : 'on this image' })),
-        h('div', null,
+        showTotal ? h('div', null,
           h('div', { class: 'secondary-figure' }, live('since', cur.started_at)),
-          h('div', { class: 'hero-caption', text: 'on this image in total' }))),
+          h('div', { class: 'hero-caption', text: 'on this image in total' })) : null),
       comparisonMeter(cur));
     if (cur.possibly_stuck) {
       card.append(h('div', { class: 'banner', style: 'margin:14px 0 0' },
@@ -591,97 +723,101 @@ function currentCard(sync, cur) {
     }
   } else if (sync.state === 'running' && cur && cur.entry) {
     card.append(
-      h('h2', null, 'Current list entry'),
+      cardHead(2, 'Current list entry'),
       h('div', { class: 'image-name', text: cur.entry }),
       h('div', { class: 'meta-line' }, h('span', { text: 'listing tags' })),
       h('div', { class: 'hero-row' }, h('div', null, h('div', { class: 'hero' }, live('since', cur.entry_started_at)),
         h('div', { class: 'hero-caption', text: 'on this entry' }))));
-  } else if (sync.state === 'cleanup') {
+  } else if (sync.state === 'running') {
+    card.append(cardHead(2, 'Run in progress'), h('div', { class: 'empty', text: 'Waiting for the first list entry to start.' }));
+  } else {
     card.append(
-      h('h2', null, 'Cleanup'),
+      cardHead(2, 'Cleanup'),
       h('div', { class: 'image-name', style: 'font-family:var(--sans)', text: 'Removing unlisted and unlinked images' }),
       h('div', { class: 'meta-line', text: 'All list entries have been processed; the final CVMFS publish follows.' }),
       h('div', { class: 'hero-row' }, h('div', null, h('div', { class: 'hero' }, live('since', cur && cur.started_at)),
         h('div', { class: 'hero-caption', text: 'in cleanup' }))));
-  } else {
-    const lr = sync.last_run || {};
-    const interrupted = sync.state === 'aborted';
-    card.append(h('h2', null, interrupted ? 'Sync interrupted' : 'Waiting for the next run'));
-    if (interrupted) {
-      card.append(h('div', { class: 'banner critical', style: 'margin:0 0 6px' },
-        h('span', { class: 'icon', 'aria-hidden': 'true', text: '⚠' }),
-        h('span', null, 'Run #' + lr.run_id + ' stopped without finishing: ' + (sync.interrupted_reason || 'unknown reason') +
-          '. The next timer run will start a fresh pass.')));
-    } else {
-      card.append(
-        h('div', { class: 'hero-row', style: 'margin-top:4px' },
-          h('div', null,
-            h('div', { class: 'hero' }, live('until', sync.next_run_at)),
-            h('div', { class: 'hero-caption', text: 'expected next run (the timer starts a run every ' + fmtDur(snap.timer_interval_s, true) + ')' }))));
-    }
-    const run = (snap.runs || []).find(r => r.run_id === lr.run_id) || {};
-    card.append(h('div', { class: 'meta-line' },
-      h('span', { text: 'Last run #' + lr.run_id + ' ' + (lr.state === 'completed' ? 'finished' : lr.state) + ' ' + fmtAgo(lr.finished_at) }),
-      h('span', { text: 'took ' + fmtDur(lr.duration_s) }),
-      h('span', { text: fmtNum(run.checked) + ' checked, ' + fmtNum(run.built) + ' built, ' + fmtNum(run.failed) + ' failed' })));
+  }
+  return card;
+}
+
+// Idle (or interrupted): the hero is the result of the last run; the timing of the next run
+// is a small secondary line.
+function idleCard(sync) {
+  const lr = sync.last_run || {};
+  const interrupted = sync.state === 'aborted';
+  const run = (snap.runs || []).find(r => r.run_id === lr.run_id) || {};
+  const card = h('section', { class: 'card span-12', 'aria-label': 'Last run' });
+  const outcome = interrupted ? 'interrupted'
+    : lr.state === 'completed' ? (run.failed ? 'completed with failures' : 'completed')
+    : lr.state === 'error' ? 'ended with an error' : (lr.state || '');
+  card.append(cardHead(2, interrupted ? 'Sync interrupted' : 'Last run #' + lr.run_id, interrupted ? 'run #' + lr.run_id : outcome));
+  if (interrupted) {
+    card.append(h('div', { class: 'banner critical', style: 'margin:0 0 6px' },
+      h('span', { class: 'icon', 'aria-hidden': 'true', text: '⚠' }),
+      h('span', null, 'Run #' + lr.run_id + ' stopped without finishing: ' + (sync.interrupted_reason || 'unknown reason') +
+        '. The next timer run will start a fresh pass.')));
+  }
+  card.append(
+    h('div', { class: 'hero-row', style: 'margin-top:4px' },
+      h('div', null, h('div', { class: 'hero' }, liveAgo(interrupted ? lr.started_at : lr.finished_at)),
+        h('div', { class: 'hero-caption', text: interrupted ? 'started' : 'finished' })),
+      interrupted ? null : h('div', null, h('div', { class: 'secondary-figure lg', text: fmtDur(lr.duration_s) }),
+        h('div', { class: 'hero-caption', text: 'took' }))),
+    h('div', { class: 'fig-row' },
+      countCell('Images checked', run.checked, null),
+      countCell('Built', run.built, 'built'),
+      countCell('Linked', run.relinked, 'relinked'),
+      countCell('Failed', run.failed, 'failed')));
+  if (!interrupted && sync.next_run_at) {
+    const when = ts(sync.next_run_at);
+    const minutes = Math.round((snap.timer_interval_s || 900) / 60);
+    card.append(h('p', { class: 'next-line' }, 'Next run ',
+      liveFn(el => { const left = when - now(); el.textContent = left > 0 ? 'expected in ' + fmtDur(left) : 'is due now'; }),
+      '. The timer starts a run ' + minutes + ' minutes after the previous run started, or right away if that has passed.'));
   }
   return card;
 }
 
 function runCard(sync) {
-  const card = h('section', { class: 'card span-4', 'aria-label': 'Run progress' });
-  if (sync.state === 'running' || sync.state === 'cleanup') {
-    const p = sync.progress;
-    const frac = sync.state === 'cleanup' ? 1 : p.entries_total ? (p.entry - 1) / p.entries_total : 0;
-    card.append(
-      h('h2', null, 'Run #' + sync.run_id, h('span', { class: 'aside' }, 'started ', live('since', sync.run_started_at, 'ago'))),
-      h('div', { class: 'hero-row', style: 'margin:4px 0 12px' },
-        h('div', null, h('div', { class: 'secondary-figure', style: 'font-size:28px' }, live('since', sync.run_started_at)),
-          h('div', { class: 'hero-caption', text: 'elapsed' })),
-        sync.eta_s !== undefined && sync.eta_s !== null ? h('div', null,
-          h('div', { class: 'secondary-figure', style: 'font-size:28px', text: '~' + fmtDur(sync.eta_s, true) }),
-          h('div', { class: 'hero-caption', text: 'left, excluding new builds' })) : null),
-      h('div', { class: 'meter', role: 'progressbar', 'aria-valuenow': Math.round(frac * 100), 'aria-valuemin': 0, 'aria-valuemax': 100 },
-        h('div', { style: 'width:' + (frac * 100).toFixed(1) + '%' })),
-      h('div', { class: 'meter-label' },
-        h('span', { text: sync.state === 'cleanup' ? 'All entries processed, cleaning up' : 'Entry ' + fmtNum(p.entry) + ' of ' + fmtNum(p.entries_total) }),
-        h('span', { text: Math.round(frac * 100) + '%' })),
-      h('div', { class: 'counts' },
-        countCell('Images checked', p.checked, null),
-        countCell('Built', p.built, 'built'),
-        countCell('Linked to existing content', p.relinked, 'relinked'),
-        countCell('Failed', p.failed, 'failed')));
-    if (sync.eta_basis_run_id) card.append(h('div', { class: 'small muted', style: 'margin-top:12px', text: 'Time left is estimated from how long the same entries took in run #' + sync.eta_basis_run_id + '.' }));
-  } else {
-    const lr = sync.last_run || {};
-    const run = (snap.runs || []).find(r => r.run_id === lr.run_id) || {};
-    card.append(
-      h('h2', null, 'Last run #' + lr.run_id, h('span', { class: 'aside', text: lr.state })),
-      h('div', { class: 'hero-row', style: 'margin:4px 0 12px' },
-        h('div', null, h('div', { class: 'secondary-figure', style: 'font-size:28px', text: fmtDur(lr.duration_s) }),
-          h('div', { class: 'hero-caption', text: 'duration' })),
-        h('div', null, h('div', { class: 'secondary-figure', style: 'font-size:28px', text: fmtAgo(lr.finished_at) }),
-          h('div', { class: 'hero-caption', text: 'finished' }))),
-      h('div', { class: 'counts' },
-        countCell('Images checked', run.checked, null),
-        countCell('Built', run.built, 'built'),
-        countCell('Linked to existing content', run.relinked, 'relinked'),
-        countCell('Failed', run.failed, 'failed')));
-  }
+  const card = h('section', { class: 'card span-4', 'aria-label': 'Current run' });
+  const p = sync.progress;
+  const frac = sync.state === 'cleanup' ? 1 : p.entries_total ? (p.entry - 1) / p.entries_total : 0;
+  const stuck = !!sync.possibly_stuck;
+  const hasEta = sync.eta_s !== undefined && sync.eta_s !== null;
+  const entryText = sync.state === 'cleanup' ? 'All entries processed, cleaning up' : 'Entry ' + fmtNum(p.entry) + ' of ' + fmtNum(p.entries_total);
+  card.append(
+    cardHead(2, 'Run #' + sync.run_id, h('span', null, 'started ', liveAgo(sync.run_started_at))),
+    h('div', { class: 'hero-row', style: 'margin:4px 0 12px' },
+      h('div', null, h('div', { class: 'secondary-figure lg' }, live('since', sync.run_started_at)),
+        h('div', { class: 'hero-caption', text: 'elapsed' })),
+      stuck ? h('div', null,
+        h('div', { class: 'secondary-figure lg muted', text: 'unknown' }),
+        h('div', { class: 'hero-caption', text: 'time left, unknown while stuck' })) :
+      hasEta ? h('div', null,
+        h('div', { class: 'secondary-figure lg', text: '~' + fmtDur(sync.eta_s, true) }),
+        h('div', { class: 'hero-caption', text: 'left, excluding new builds' })) : null),
+    h('div', { class: 'meter', role: 'progressbar', 'aria-label': 'Run progress', 'aria-valuetext': entryText,
+        'aria-valuenow': Math.round(frac * 100), 'aria-valuemin': 0, 'aria-valuemax': 100 },
+      h('div', { style: 'width:' + (frac * 100).toFixed(1) + '%' })),
+    h('div', { class: 'meter-label' },
+      h('span', { text: entryText }),
+      h('span', { text: Math.round(frac * 100) + '%' })),
+    h('div', { class: 'counts' },
+      countCell('Images checked', p.checked, null),
+      countCell('Built', p.built, 'built'),
+      countCell('Linked', p.relinked, 'relinked'),
+      countCell('Failed', p.failed, 'failed')));
+  if (sync.eta_basis_run_id && !stuck) card.append(h('div', { class: 'small muted', style: 'margin-top:12px', text: 'Time left is estimated from how long the same entries took in run #' + sync.eta_basis_run_id + '.' }));
   return card;
-}
-
-function countCell(label, value, mark) {
-  return h('div', { class: 'count' },
-    h('div', { class: 'v', text: fmtNum(value) }),
-    h('div', { class: 'l' }, mark ? h('i', { class: 'mark ' + mark, 'aria-hidden': 'true' }) : null, label));
 }
 
 function nextCard() {
   const items = snap.next || [];
+  const fromLastRun = snap.next_basis === 'last_run';
   const card = h('section', { class: 'card span-4' },
-    h('h2', null, 'Up next', snap.next_remaining_entries !== undefined
-      ? h('span', { class: 'aside', text: fmtNum(snap.next_remaining_entries) + ' list entries to go' }) : null));
+    cardHead(2, fromLastRun ? 'First up in the next run' : 'Up next', snap.next_remaining_entries !== undefined
+      ? fmtNum(snap.next_remaining_entries) + (fromLastRun ? ' list entries in all' : ' list entries to go') : null));
   if (!items.length) {
     card.append(h('div', { class: 'empty', text: snap.sync.state === 'running' ? 'Nothing left in this run.' : 'The next run starts from the top of docker_images.txt.' }));
     return card;
@@ -710,20 +846,19 @@ function nextCard() {
 
 function changesCard() {
   const rows = snap.recent_changes || [];
-  const card = h('section', { class: 'card span-8' },
-    h('h2', null, 'Recently published', h('span', { class: 'aside', text: 'images built or linked into CVMFS' })));
+  const card = h('section', { class: 'card span-8' }, cardHead(2, 'Recently published', 'images built or linked into CVMFS'));
   if (!rows.length) { card.append(h('div', { class: 'empty', text: 'No images have been published yet.' })); return card; }
-  card.append(h('div', { class: 'table-scroll' }, h('table', null,
+  card.append(h('div', { class: 'table-scroll', 'data-label': 'Recently published images', 'data-key': 'scroll-changes' }, h('table', null,
     h('thead', null, h('tr', null,
       h('th', { class: 'opt', text: 'Finished' }), h('th', { class: 'opt', text: 'Result' }), h('th', { text: 'Image' }),
       h('th', { class: 'r', text: 'Total' }), h('th', { class: 'r opt', text: 'Build' }), h('th', { class: 'r opt', text: 'Publish' }),
       h('th', { class: 'r opt', text: 'Size' }))),
     h('tbody', null, rows.slice(0, 12).map(r => h('tr', null,
-      h('td', { class: 'nowrap muted opt', title: fmtWhen(r.finished_at), text: fmtAgo(r.finished_at) }),
+      h('td', { class: 'nowrap muted opt', title: fmtWhen(r.finished_at) }, liveAgo(r.finished_at)),
       h('td', { class: 'opt' }, outcomeCell(r.outcome)),
       h('td', { class: 'img' }, h('div', { class: 'name', title: imageTitle(r.image), text: shortImage(r.image) }),
         h('div', { class: 'sub narrow-only' }, h('i', { class: 'mark ' + r.outcome, 'aria-hidden': 'true' }),
-          (OUTCOME[r.outcome] || r.outcome) + ' ' + fmtAgo(r.finished_at))),
+          (OUTCOME[r.outcome] || r.outcome) + ' ', liveAgo(r.finished_at))),
       h('td', { class: 'r num nowrap', text: fmtDur(r.duration_s) }),
       h('td', { class: 'r num nowrap opt', text: r.build_s !== undefined ? fmtDur(r.build_s) : NONE }),
       h('td', { class: 'r num nowrap opt', text: r.publish_s !== undefined ? fmtDur(r.publish_s) : NONE }),
@@ -731,41 +866,59 @@ function changesCard() {
   return card;
 }
 
+function failingRow(f) {
+  const known = !!f.last_success_at;
+  const error = (f.outcome === 'expand_failed' ? 'Tag listing: ' : '') + (f.last_error || 'no error message');
+  return h('tr', null,
+    h('td', { class: 'img' },
+      h('div', { class: 'name', title: imageTitle(f.image) },
+        h('i', { class: 'mark ' + f.outcome, 'aria-hidden': 'true' }), shortImage(f.image)),
+      h('div', { class: 'err', title: f.last_error || '', text: error })),
+    known
+      ? h('td', { class: 'r num nowrap', title: 'First failed ' + fmtWhen(f.failing_since) },
+          liveFn(el => { el.textContent = fmtFailingFor(f.failing_since); markNone(el); }))
+      : h('td', { class: 'r muted norec', title: 'Earliest failure kept: ' + fmtWhen(f.failing_since), text: 'No success on record' }),
+    h('td', { class: 'r num', text: fmtNum(f.consecutive_failures) }));
+}
+
 function failingCard() {
   const rows = snap.failing || [];
-  const card = h('section', { class: 'card span-7' },
-    h('h2', null, 'Failing images', h('span', { class: 'aside', text: rows.length ? rows.length + ' failing in the latest run' : '' })));
+  const total = typeof snap.failing_total === 'number' ? snap.failing_total : rows.length;
+  const aside = !rows.length ? '' : total > rows.length ? 'showing ' + rows.length + ' of ' + total : total + ' failing in the latest run';
+  const card = h('section', { class: 'card span-7' }, cardHead(2, 'Failing images', aside));
   if (!rows.length) { card.append(h('div', { class: 'empty', text: 'Every image succeeded in the latest run.' })); return card; }
+  // Images that started failing recently come first, newest first; those that never
+  // succeeded (nothing to compare with) follow under their own heading.
+  const recent = rows.filter(f => f.last_success_at)
+    .sort((a, b) => (ts(b.failing_since) || 0) - (ts(a.failing_since) || 0));
+  const never = rows.filter(f => !f.last_success_at);
+  const groups = [h('tbody', null, recent.map(failingRow))];
+  if (never.length) {
+    groups.push(h('tbody', null,
+      h('tr', null, h('th', { class: 'group-head', scope: 'colgroup', colspan: '3', text: 'Never succeeded (' + never.length + ')' })),
+      never.map(failingRow)));
+  }
+  if (!recent.length) groups.shift();
   card.append(h('table', null,
     h('thead', null, h('tr', null,
       h('th', { text: 'Image and last error' }), h('th', { class: 'r', text: 'Failing for' }), h('th', { class: 'r', text: 'Runs' }))),
-    h('tbody', null, rows.map(f => {
-      const since = ts(f.failing_since);
-      const known = !!f.last_success_at;
-      const error = (f.outcome === 'expand_failed' ? 'Tag listing: ' : '') + (f.last_error || 'no error message');
-      return h('tr', null,
-        h('td', { class: 'img' },
-          h('div', { class: 'name', title: imageTitle(f.image) },
-            h('i', { class: 'mark ' + f.outcome, 'aria-hidden': 'true' }), shortImage(f.image)),
-          h('div', { class: 'err', title: f.last_error || '', text: error })),
-        h('td', { class: 'r num nowrap', title: (known ? 'First failed ' : 'No success on record; earliest failure kept is ') + fmtWhen(f.failing_since),
-          text: since === null ? NONE : (known ? '' : '≥ ') + fmtSpan(now() - since) }),
-        h('td', { class: 'r num', text: fmtNum(f.consecutive_failures) }));
-    }))));
-  card.append(h('div', { class: 'small muted', style: 'margin-top:8px', text: 'Runs counts consecutive failed runs since the last success. "≥" means no success is on record.' }));
+    groups));
+  card.append(h('div', { class: 'small muted', style: 'margin-top:8px', text: 'Runs counts consecutive failed runs since the last success.' }));
   return card;
 }
 
 function recentCard() {
   const rows = snap.recent || [];
-  const card = h('section', { class: 'card span-5' },
-    h('h2', null, 'All recent checks', h('span', { class: 'aside', text: 'most change nothing' })));
+  const card = h('section', { class: 'card span-5' }, cardHead(2, 'All recent checks', 'most change nothing'));
   if (!rows.length) { card.append(h('div', { class: 'empty', text: 'No images checked yet.' })); return card; }
-  card.append(h('table', null, h('tbody', null, rows.slice(0, 12).map(r => h('tr', null,
-    h('td', { class: 'nowrap muted', title: fmtWhen(r.finished_at), text: fmtAgo(r.finished_at) }),
-    h('td', { style: 'width:1%' }, h('i', { class: 'mark ' + r.outcome, title: OUTCOME[r.outcome], 'aria-label': OUTCOME[r.outcome] })),
-    h('td', { class: 'img' }, h('div', { class: 'name', title: imageTitle(r.image) + (r.error ? '\n' + r.error : ''), text: shortImage(r.image) })),
-    h('td', { class: 'r num nowrap', text: fmtDur(r.duration_s) }))))));
+  card.append(h('table', null,
+    h('thead', { class: 'vh' }, h('tr', null,
+      h('th', { text: 'Checked' }), h('th', { text: 'Result' }), h('th', { text: 'Image' }), h('th', { class: 'r', text: 'Duration' }))),
+    h('tbody', null, rows.slice(0, 12).map(r => h('tr', null,
+      h('td', { class: 'nowrap muted', title: fmtWhen(r.finished_at) }, liveAgo(r.finished_at)),
+      h('td', { style: 'width:1%' }, h('i', { class: 'mark ' + r.outcome, role: 'img', title: OUTCOME[r.outcome], 'aria-label': OUTCOME[r.outcome] })),
+      h('td', { class: 'img' }, h('div', { class: 'name', title: imageTitle(r.image) + (r.error ? '\n' + r.error : ''), text: shortImage(r.image) })),
+      h('td', { class: 'r num nowrap', text: fmtDur(r.duration_s) }))))));
   return card;
 }
 
@@ -812,7 +965,52 @@ function roundedTop(x, y, w, hgt, r) {
   return `M${x},${y + hgt}V${y + r}Q${x},${y} ${x + r},${y}H${x + w - r}Q${x + w},${y} ${x + w},${y + r}V${y + hgt}Z`;
 }
 
-function publishedChart(days, W) {
+// Each chart is one Tab stop (roving tabindex): Left and Right move between bars, Home and End
+// jump to the first and last. `describe(i)` gives the tooltip and the highlight for bar i; the
+// tooltip follows the active bar. Pointer events cover mouse, touch and pen: a mouse shows the
+// tooltip while hovering, a tap shows it and keeps it until a tap elsewhere or Escape.
+function wireBars(svg, key, hits, describe) {
+  let active = chartActive[key] === undefined ? hits.length - 1 : Math.min(chartActive[key], hits.length - 1);
+  hits.forEach((hit, i) => {
+    const d = describe(i);
+    const clear = d.off;
+    const present = at => { d.on(); showTip(at, d.title, d.rows, clear); };
+    hit.setAttribute('tabindex', i === active ? '0' : '-1');
+    hit._present = () => present({ el: hit });
+    hit.addEventListener('pointermove', e => {
+      if (e.pointerType === 'mouse') present({ mouse: true, x: e.clientX, y: e.clientY });
+    });
+    hit.addEventListener('pointerleave', e => { if (e.pointerType === 'mouse') hideTipFor(clear); });
+    hit.addEventListener('pointerdown', e => { if (e.pointerType !== 'mouse') present({ el: hit }); });
+    hit.addEventListener('focus', () => {
+      hits[active].setAttribute('tabindex', '-1');
+      active = i; chartActive[key] = i;
+      hit.setAttribute('tabindex', '0');
+      if (!restoringFocus) present({ el: hit });
+    });
+    hit.addEventListener('blur', () => hideTipFor(clear));
+  });
+  svg.addEventListener('keydown', e => {
+    const i = hits.indexOf(e.target);
+    if (i < 0) return;
+    let j;
+    if (e.key === 'ArrowLeft') j = i - 1;
+    else if (e.key === 'ArrowRight') j = i + 1;
+    else if (e.key === 'Home') j = 0;
+    else if (e.key === 'End') j = hits.length - 1;
+    else return;
+    e.preventDefault();
+    j = Math.max(0, Math.min(hits.length - 1, j));
+    if (j !== i) hits[j].focus();
+  });
+}
+
+function hitRect(key, i, attrs, label) {
+  return s('rect', Object.assign({ class: 'hit', fill: 'transparent', role: 'img', 'aria-label': label,
+    'data-key': 'bar-' + key + '-' + i }, attrs));
+}
+
+function publishedChart(days, W, today) {
   const H = 220, m = { l: 34, r: 6, t: 10, b: 24 };
   const iw = W - m.l - m.r, ih = H - m.t - m.b;
   const band = iw / days.length, bw = Math.min(24, Math.max(3, band - 4));
@@ -820,43 +1018,54 @@ function publishedChart(days, W) {
   const max = sc.top;
   const y = v => m.t + ih - (v / max) * ih;
   const every = band * 7 >= 56 ? 7 : 14;
-  const svg = s('svg', { viewBox: `0 0 ${W} ${H}`, width: W, height: H, role: 'img', 'aria-label': 'Images published per day, last 30 days' });
+  const svg = s('svg', { viewBox: `0 0 ${W} ${H}`, width: W, height: H, role: 'group', 'aria-label': 'Images published per day, last 30 days' });
   for (let i = 0; i <= sc.n; i++) {
     const v = sc.step * i, yy = y(v);
     svg.append(s('line', { x1: m.l, x2: W - m.r, y1: yy, y2: yy, stroke: i === 0 ? 'var(--baseline)' : 'var(--grid)', 'stroke-width': 1 }));
     svg.append(s('text', { x: m.l - 6, y: yy + 3.5, 'text-anchor': 'end' }, fmtNum(v)));
   }
+  const hits = [];
   days.forEach((d, i) => {
     const x = m.l + i * band + (band - bw) / 2;
     const hb = (d.built / max) * ih, hr = (d.relinked / max) * ih;
     const base = m.t + ih;
+    const partial = d.date === today;
+    // Today is not over, so its bar is drawn lighter with a dashed edge.
+    const look = color => partial
+      ? { fill: color, 'fill-opacity': 0.3, stroke: color, 'stroke-width': 1.5, 'stroke-dasharray': '3 2' }
+      : { fill: color };
     if (d.built > 0) {
       svg.append(d.relinked > 0
-        ? s('rect', { x, y: base - hb, width: bw, height: hb, fill: 'var(--series-1)' })
-        : s('path', { d: roundedTop(x, base - hb, bw, hb, 4), fill: 'var(--series-1)' }));
+        ? s('rect', Object.assign({ x, y: base - hb, width: bw, height: hb }, look('var(--series-1)')))
+        : s('path', Object.assign({ d: roundedTop(x, base - hb, bw, hb, 4) }, look('var(--series-1)'))));
     }
     if (d.relinked > 0) {
       const top = base - hb - (d.built > 0 ? 2 : 0) - hr;
-      svg.append(s('path', { d: roundedTop(x, top, bw, hr, 4), fill: 'var(--series-2)' }));
+      svg.append(s('path', Object.assign({ d: roundedTop(x, top, bw, hr, 4) }, look('var(--series-2)'))));
     }
     if (i % every === (days.length - 1) % every) {
       svg.append(s('text', { x: x + bw / 2, y: H - 6, 'text-anchor': 'middle' }, dayLabel(d.date)));
     }
-    const hit = s('rect', { x: m.l + i * band, y: m.t, width: band, height: ih, fill: 'transparent', tabindex: 0 });
-    const show = e => {
-      hit.setAttribute('fill', 'var(--wash)');
-      showTip(e, dayLabel(d.date), [['Built', fmtNum(d.built), 'var(--series-1)'], ['Linked', fmtNum(d.relinked), 'var(--series-2)'],
-        ['Total', fmtNum(d.built + d.relinked)]]);
+    const when = dayLabel(d.date) + (partial ? ' (today so far)' : '');
+    const hit = hitRect('published', i, { x: m.l + i * band, y: m.t, width: band, height: ih },
+      when + ': ' + fmtNum(d.built) + ' built, ' + fmtNum(d.relinked) + ' linked');
+    hits.push(hit);
+  });
+  hits.forEach(hit => svg.append(hit));
+  wireBars(svg, 'published', hits, i => {
+    const d = days[i];
+    return {
+      title: dayLabel(d.date) + (d.date === today ? ' (today so far)' : ''),
+      rows: [['Built', fmtNum(d.built), 'var(--series-1)'], ['Linked', fmtNum(d.relinked), 'var(--series-2)'],
+        ['Total', fmtNum(d.built + d.relinked)]],
+      on: () => hits[i].setAttribute('fill', 'var(--wash)'),
+      off: () => hits[i].setAttribute('fill', 'transparent'),
     };
-    const hide = () => { hit.setAttribute('fill', 'transparent'); hideTip(); };
-    hit.addEventListener('mousemove', show); hit.addEventListener('focus', show);
-    hit.addEventListener('mouseleave', hide); hit.addEventListener('blur', hide);
-    svg.append(hit);
   });
   return svg;
 }
 
-function runTimeChart(days, W) {
+function runTimeChart(days, W, today) {
   const H = 220, m = { l: 44, r: 44, t: 10, b: 24 };
   const iw = W - m.l - m.r, ih = H - m.t - m.b;
   const vals = days.map(d => d.run_p50_s);
@@ -865,7 +1074,7 @@ function runTimeChart(days, W) {
   const x = i => m.l + (iw * i) / Math.max(1, days.length - 1);
   const y = v => m.t + ih - (v / max) * ih;
   const every = (iw / Math.max(1, days.length - 1)) * 7 >= 56 ? 7 : 14;
-  const svg = s('svg', { viewBox: `0 0 ${W} ${H}`, width: W, height: H, role: 'img', 'aria-label': 'Median run duration per day, last 30 days' });
+  const svg = s('svg', { viewBox: `0 0 ${W} ${H}`, width: W, height: H, role: 'group', 'aria-label': 'Median run duration per day, last 30 days' });
   for (let i = 0; i <= sc.n; i++) {
     const v = sc.step * i * 60, yy = y(v);
     svg.append(s('line', { x1: m.l, x2: W - m.r, y1: yy, y2: yy, stroke: i === 0 ? 'var(--baseline)' : 'var(--grid)', 'stroke-width': 1 }));
@@ -889,34 +1098,43 @@ function runTimeChart(days, W) {
   const dot = s('circle', { r: 4, fill: 'var(--series-1)', stroke: 'var(--surface)', 'stroke-width': 2, visibility: 'hidden' });
   svg.append(cross, dot);
   const step = iw / Math.max(1, days.length - 1);
-  days.forEach((day, i) => {
-    const hit = s('rect', { x: x(i) - step / 2, y: m.t, width: step, height: ih, fill: 'transparent', tabindex: 0 });
-    const show = e => {
-      cross.setAttribute('x1', x(i)); cross.setAttribute('x2', x(i)); cross.setAttribute('visibility', 'visible');
-      if (day.run_p50_s !== null) { dot.setAttribute('cx', x(i)); dot.setAttribute('cy', y(day.run_p50_s)); dot.setAttribute('visibility', 'visible'); }
-      else dot.setAttribute('visibility', 'hidden');
-      showTip(e, dayLabel(day.date), [['Median run', fmtDur(day.run_p50_s)], ['Runs completed', fmtNum(day.runs)]]);
+  const hits = days.map((day, i) => {
+    const when = dayLabel(day.date) + (day.date === today ? ' (today so far)' : '');
+    return hitRect('runtime', i, { x: x(i) - step / 2, y: m.t, width: step, height: ih },
+      day.run_p50_s === null ? when + ': no completed runs'
+        : when + ': median run ' + fmtDur(day.run_p50_s) + ', ' + fmtNum(day.runs) + (day.runs === 1 ? ' run' : ' runs') + ' completed');
+  });
+  hits.forEach(hit => svg.append(hit));
+  wireBars(svg, 'runtime', hits, i => {
+    const day = days[i];
+    return {
+      title: dayLabel(day.date) + (day.date === today ? ' (today so far)' : ''),
+      rows: [['Median run', fmtDur(day.run_p50_s)], ['Runs completed', fmtNum(day.runs)]],
+      on: () => {
+        cross.setAttribute('x1', x(i)); cross.setAttribute('x2', x(i)); cross.setAttribute('visibility', 'visible');
+        if (day.run_p50_s !== null) { dot.setAttribute('cx', x(i)); dot.setAttribute('cy', y(day.run_p50_s)); dot.setAttribute('visibility', 'visible'); }
+        else dot.setAttribute('visibility', 'hidden');
+      },
+      off: () => { cross.setAttribute('visibility', 'hidden'); dot.setAttribute('visibility', 'hidden'); },
     };
-    const hide = () => { cross.setAttribute('visibility', 'hidden'); dot.setAttribute('visibility', 'hidden'); hideTip(); };
-    hit.addEventListener('mousemove', show); hit.addEventListener('focus', show);
-    hit.addEventListener('mouseleave', hide); hit.addEventListener('blur', hide);
-    svg.append(hit);
   });
   return svg;
 }
 
-function tableView(days) {
-  return h('details', { class: 'table-view' }, h('summary', { text: 'Show as table' }),
-    h('div', { class: 'table-scroll' }, h('table', null,
+function tableView(days, key, today) {
+  return h('details', { class: 'table-view', 'data-key': 'table-' + key, open: openKeys.has('table-' + key) ? '' : null },
+    h('summary', { 'data-key': 'summary-' + key, text: 'Show as table' }),
+    h('div', { class: 'table-scroll', 'data-label': key === 'published' ? 'Images published per day, table' : 'Median run duration per day, table',
+        'data-key': 'scroll-' + key }, h('table', null,
       h('thead', null, h('tr', null, ['Day (UTC)', 'Built', 'Linked', 'Runs', 'Median run'].map((t, i) => h('th', { class: i ? 'r' : '', text: t })))),
       h('tbody', null, days.slice().reverse().map(d => h('tr', null,
-        h('td', { text: d.date }), h('td', { class: 'r num', text: d.built }), h('td', { class: 'r num', text: d.relinked }),
+        h('td', { text: d.date + (d.date === today ? ' (today so far)' : '') }), h('td', { class: 'r num', text: d.built }), h('td', { class: 'r num', text: d.relinked }),
         h('td', { class: 'r num', text: d.runs }), h('td', { class: 'r num', text: fmtDur(d.run_p50_s) })))))));
 }
 
 function slowestCard() {
   const rows = snap.stats.slowest_builds_7d || [];
-  const card = h('section', { class: 'card span-4' }, h('h2', null, 'Slowest builds', h('span', { class: 'aside', text: 'last 7 days' })));
+  const card = h('section', { class: 'card span-4' }, cardHead(3, 'Slowest builds', 'last 7 days'));
   if (!rows.length) { card.append(h('div', { class: 'empty', text: 'No builds in the last 7 days.' })); return card; }
   const max = Math.max(...rows.map(r => r.build_s || 0));
   card.append(h('div', { class: 'barlist' }, rows.map(r => h('div', { class: 'row' },
@@ -928,24 +1146,26 @@ function slowestCard() {
 
 function rebuiltCard() {
   const rows = snap.stats.most_rebuilt_30d || [];
-  const card = h('section', { class: 'card span-4' }, h('h2', null, 'Rebuilt most often', h('span', { class: 'aside', text: 'last 30 days' })));
+  const card = h('section', { class: 'card span-4' }, cardHead(3, 'Rebuilt most often', 'last 30 days'));
   if (!rows.length) { card.append(h('div', { class: 'empty', text: 'No image was built more than once.' })); return card; }
-  card.append(h('table', null, h('tbody', null, rows.map(r => h('tr', null,
-    h('td', { class: 'img' }, h('div', { class: 'name', title: imageTitle(r.image), text: shortImage(r.image) })),
-    h('td', { class: 'r num nowrap', text: r.builds + ' builds' }))))));
+  card.append(h('table', null,
+    h('thead', { class: 'vh' }, h('tr', null, h('th', { text: 'Image' }), h('th', { class: 'r', text: 'Builds' }))),
+    h('tbody', null, rows.map(r => h('tr', null,
+      h('td', { class: 'img' }, h('div', { class: 'name', title: imageTitle(r.image), text: shortImage(r.image) })),
+      h('td', { class: 'r num nowrap', text: r.builds + ' builds' }))))));
   card.append(h('div', { class: 'small muted', style: 'margin-top:8px', text: 'Usually mutable tags such as :latest that upstream re-pushes.' }));
   return card;
 }
 
 function newEntriesCard() {
   const rows = snap.stats.new_entries || [];
-  const card = h('section', { class: 'card span-4' }, h('h2', null, 'New list entries', h('span', { class: 'aside', text: 'time until available' })));
+  const card = h('section', { class: 'card span-4' }, cardHead(3, 'New list entries', 'time until available'));
   if (!rows.length) { card.append(h('div', { class: 'empty', text: 'No entries added since tracking began.' })); return card; }
   card.append(h('table', null,
     h('thead', null, h('tr', null, h('th', { text: 'Entry' }), h('th', { text: 'Added' }), h('th', { class: 'r', text: 'Available after' }))),
     h('tbody', null, rows.slice(0, 6).map(r => h('tr', null,
       h('td', { class: 'img' }, h('div', { title: r.entry, text: r.entry })),
-      h('td', { class: 'nowrap muted', title: fmtWhen(r.first_seen_at), text: fmtAgo(r.first_seen_at) }),
+      h('td', { class: 'nowrap muted', title: fmtWhen(r.first_seen_at) }, liveAgo(r.first_seen_at)),
       h('td', { class: 'r num nowrap', text: r.time_to_publish_s !== null ? fmtDur(r.time_to_publish_s) : 'pending' }))))));
   card.append(h('div', { class: 'small muted', style: 'margin-top:8px', text: 'Measured from the first run that saw the entry.' }));
   return card;
@@ -953,7 +1173,7 @@ function newEntriesCard() {
 
 function runsCard() {
   const rows = snap.runs || [];
-  const card = h('section', { class: 'card span-12' }, h('h2', null, 'Recent runs'));
+  const card = h('section', { class: 'card span-12' }, cardHead(3, 'Recent runs'));
   if (!rows.length) { card.append(h('div', { class: 'empty', text: 'No runs yet.' })); return card; }
   const badge = (r, short) => {
     const map = { running: ['good', 'Running', 'Running'],
@@ -962,16 +1182,14 @@ function runsCard() {
     const [cls, label, shortLabel] = map[r.state] || ['', r.state, r.state];
     return h('span', { class: 'state-badge', title: label }, h('i', { class: 'dot ' + cls, 'aria-hidden': 'true' }), short ? shortLabel : label);
   };
-  // On narrow screens the result moves under the run number and the start time is shortened.
-  card.append(h('div', { class: 'table-scroll' }, h('table', null,
+  // On narrow screens the result moves under the run number.
+  card.append(h('div', { class: 'table-scroll', 'data-label': 'Recent runs', 'data-key': 'scroll-runs' }, h('table', null,
     h('thead', null, h('tr', null, ['Run', 'Started', 'Duration', 'Checked', 'Built', 'Linked', 'Failed', 'Result']
       .map((t, i) => h('th', { class: (i >= 2 && i <= 6 ? 'r' : '') + (i === 3 || i === 5 || i === 7 ? ' opt' : ''), text: t })))),
     h('tbody', null, rows.map(r => h('tr', null,
       h('td', { class: 'num nowrap' }, '#' + r.run_id + (r.dry_run ? ' (dry run)' : ''),
         h('div', { class: 'small narrow-only', style: 'margin-top:2px' }, badge(r, true))),
-      h('td', { class: 'nowrap muted', title: fmtWhen(r.started_at) },
-        h('span', { class: 'wide-only', text: fmtAgo(r.started_at) }),
-        h('span', { class: 'narrow-only', text: ts(r.started_at) ? fmtSpan(now() - ts(r.started_at)) + ' ago' : NONE })),
+      h('td', { class: 'nowrap muted', title: fmtWhen(r.started_at) }, liveAgo(r.started_at)),
       h('td', { class: 'r num nowrap' }, r.state === 'running' ? live('since', r.started_at) : fmtDur(r.duration_s)),
       h('td', { class: 'r num opt', text: fmtNum(r.checked) }),
       h('td', { class: 'r num', text: fmtNum(r.built) }),
@@ -983,68 +1201,159 @@ function runsCard() {
 
 // ---------------------------------------------------------------- render
 
+// A structural fingerprint of a built node: tags, attributes and text. Time-dependent text is
+// built with live()/liveFn(), whose text and inline style are left out (the one-second tick
+// maintains them), and a chart slot stands for its data (data-sig). The open attribute of a
+// details element is reader state, not content.
+function fingerprint(node) {
+  if (node.nodeType === 3) return node.nodeValue;
+  const isLive = node.hasAttribute('data-live');
+  const parts = [node.tagName];
+  for (const a of node.attributes) {
+    if (a.name === 'open' || (isLive && a.name === 'style')) continue;
+    parts.push(a.name + '=' + a.value);
+  }
+  if (isLive || node.classList.contains('chart-slot')) return '<' + parts.join('|') + '/>';
+  let out = '<' + parts.join('|') + '>';
+  for (const c of node.childNodes) out += fingerprint(c);
+  return out + '</>';
+}
+
+function keyed(key, node) {
+  node.setAttribute('data-row', key);
+  return node;
+}
+
+function buildRows(sync) {
+  if (sync.state === 'unknown') {
+    return [keyed('empty', h('div', { class: 'card empty', text: 'No sync runs have been recorded yet.' }))];
+  }
+  const days = snap.stats.daily || [];
+  const today = (snap.generated_at || '').slice(0, 10);
+  const running = sync.state === 'running' || sync.state === 'cleanup';
+  const first = currentCard(sync, snap.current);
+  const topCards = running ? [first, runCard(sync)] : [first];
+  const seg = h('div', { class: 'seg', role: 'group', 'aria-label': 'Statistics window' },
+    ['24h', '7d', '30d'].map(wn => h('button', {
+      type: 'button', 'aria-pressed': String(wn === statsWindow), 'data-key': 'seg-' + wn,
+      text: wn === '24h' ? 'Last 24 hours' : wn === '7d' ? '7 days' : '30 days',
+      onclick: () => { statsWindow = wn; localStorage.setItem('statsWindow', wn); render(); },
+    })));
+  return [
+    keyed('top', h('div', { class: 'grid' }, topCards)),
+    keyed('mid', h('div', { class: 'grid' }, nextCard(), changesCard())),
+    keyed('issues', h('div', { class: 'grid' }, failingCard(), recentCard())),
+    keyed('stats-head', h('div', { class: 'section-head' }, h('h2', { text: 'Statistics' }), seg)),
+    keyed('tiles', tiles()),
+    keyed('charts', h('div', { class: 'grid' },
+      h('section', { class: 'card span-6 chart' },
+        cardHead(3, 'Images published per day', 'last 30 days, UTC'),
+        h('div', { class: 'chart-intro' },
+          h('div', { class: 'legend' },
+            h('span', null, h('i', { style: 'background:var(--series-1)' }), 'Built'),
+            h('span', null, h('i', { style: 'background:var(--series-2)' }), 'Linked')),
+          h('p', { class: 'chart-note', text: LINKED_NOTE + ' The dashed bar is today so far.' })),
+        chartSlot(publishedChart, days, today), tableView(days, 'published', today)),
+      h('section', { class: 'card span-6 chart' },
+        cardHead(3, 'Median run duration per day', 'last 30 days, UTC'),
+        h('div', { class: 'chart-intro' },
+          h('p', { class: 'chart-note', text: 'The middle run time of the runs that finished each day. A day without a finished run has no point.' })),
+        chartSlot(runTimeChart, days, today), tableView(days, 'runtime', today)))),
+    keyed('stats-cards', h('div', { class: 'grid' }, slowestCard(), rebuiltCard(), newEntriesCard())),
+    keyed('runs', h('div', { class: 'grid' }, runsCard())),
+  ];
+}
+
 function render() {
   // Transactional: everything is built into detached nodes first (any throw leaves the page
   // exactly as it was); the pill, title, repository name, content and banners are committed
   // together only after the whole build has succeeded.
+  //
+  // Refreshes keep what the reader was doing: sections whose content did not change are left
+  // alone (nothing is rebuilt when nothing changed), open tables stay open, and focus, the
+  // active chart bar and its tooltip are put back on the equivalent element.
   const sync = snap.sync || {};
+  openKeys = new Set([...document.querySelectorAll('#app details[data-key][open]')].map(d => d.dataset.key));
   const pill = statePill(sync, snap.current);
   const title = (sync.state === 'running' && snap.current && snap.current.image
     ? shortImage(snap.current.image) + ' · ' : '') + 'CVMFS Singularity Sync status';
   const repo = snap.repository || '';
-  let content;
-  if (sync.state === 'unknown') {
-    content = [h('div', { class: 'card empty', text: 'No sync runs have been recorded yet.' })];
-  } else {
-    const days = snap.stats.daily || [];
-    const statsTiles = h('div', { id: 'tiles' }, tiles());
-    const seg = h('div', { class: 'seg', role: 'group', 'aria-label': 'Statistics window' },
-      ['24h', '7d', '30d'].map(wn => h('button', {
-        type: 'button', 'aria-pressed': String(wn === statsWindow), text: wn === '24h' ? 'Last 24 hours' : wn === '7d' ? '7 days' : '30 days',
-        onclick: () => { statsWindow = wn; localStorage.setItem('statsWindow', wn); render(); },
-      })));
-    content = [
-      h('div', { class: 'grid' }, currentCard(sync, snap.current), runCard(sync)),
-      h('div', { class: 'grid', style: 'margin-top:16px' }, nextCard(), changesCard()),
-      h('div', { class: 'grid', style: 'margin-top:16px' }, failingCard(), recentCard()),
-      h('div', { class: 'section-title' }, h('span', { text: 'Statistics' }), seg),
-      statsTiles,
-      h('div', { class: 'grid', style: 'margin-top:16px' },
-        h('section', { class: 'card span-6 chart' },
-          h('h2', null, 'Images published per day', h('span', { class: 'aside', text: 'last 30 days, UTC' })),
-          h('div', { class: 'legend' },
-            h('span', null, h('i', { style: 'background:var(--series-1)' }), 'Built'),
-            h('span', null, h('i', { style: 'background:var(--series-2)' }), 'Linked to existing content')),
-          chartSlot(publishedChart, days), tableView(days)),
-        h('section', { class: 'card span-6 chart' },
-          h('h2', null, 'Median run duration per day', h('span', { class: 'aside', text: 'last 30 days, UTC' })),
-          h('div', { class: 'legend legend-spacer', style: 'visibility:hidden' }, h('span', null, '.')),
-          chartSlot(runTimeChart, days), tableView(days))),
-      h('div', { class: 'grid', style: 'margin-top:16px' }, slowestCard(), rebuiltCard(), newEntriesCard()),
-      h('div', { class: 'grid', style: 'margin-top:16px' }, runsCard())];
-    // Dry-run the charts while detached (this also proves the data can be drawn).
-    content.forEach(node => node.querySelectorAll('.chart-slot').forEach(el => el._draw()));
-  }
+  const rows = buildRows(sync);
+  rows.forEach(node => { node._fp = fingerprint(node); });
+  // Dry-run the charts while detached (this also proves the data can be drawn).
+  rows.forEach(node => node.querySelectorAll('.chart-slot').forEach(el => el._draw()));
   const banners = buildBanners();
 
+  // Commit. Nothing above touched the page.
   document.getElementById('repo').textContent = repo;
-  document.getElementById('state-pill').replaceChildren(pill);
-  document.title = title;
-  document.getElementById('app').replaceChildren(...content);
+  document.getElementById('state-pill').replaceChildren(pill);  // new pill: the dot pulses again
+  if (document.title !== title) document.title = title;
+  const kept = commitRows(rows);
   commitBanners(banners);
-  // Redraw at the real width now that the slots are attached. The same code already ran above.
-  try { drawCharts(); } catch (e) { console.error(e); }
+  // Redraw only new sections at the real width now that they are attached. The same code
+  // already ran above.
+  try { kept.fresh.forEach(node => node.querySelectorAll('.chart-slot').forEach(el => el._draw())); } catch (e) { console.error(e); }
+  markScrollables();
+  restoreFocus(kept.focusKey, kept.tipWas);
 }
 
-function chartSlot(draw, days) {
-  const el = h('div', { class: 'chart-slot' });
-  el._draw = () => el.replaceChildren(draw(days, Math.max(240, Math.floor(el.clientWidth))));
+// Put the new sections in place of the old ones, replacing only those whose fingerprint changed.
+function commitRows(rows) {
+  const app = document.getElementById('app');
+  const active = document.activeElement;
+  const focusKey = active && active !== document.body && app.contains(active) ? active.dataset.key || null : null;
+  const tipWas = tipVisible();
+  const old = [...app.children];
+  const sameShape = old.length === rows.length && old.every((o, i) => o.dataset.row === rows[i].dataset.row);
+  const fresh = [];
+  if (!sameShape) {
+    app.replaceChildren(...rows);
+    fresh.push(...rows);
+  } else {
+    rows.forEach((node, i) => {
+      if (old[i]._fp !== node._fp) { old[i].replaceWith(node); fresh.push(node); }
+    });
+  }
+  return { fresh, focusKey, tipWas };
+}
+
+function restoreFocus(key, tipWas) {
+  if (!key) return;
+  const cur = document.activeElement;
+  if (cur && cur.isConnected && cur.dataset && cur.dataset.key === key) return;
+  const el = document.querySelector('[data-key="' + CSS.escape(key) + '"]');
+  if (!el) return;
+  restoringFocus = true;
+  try { el.focus({ preventScroll: true }); } finally { restoringFocus = false; }
+  if (tipWas && el._present) el._present();
+}
+
+function chartSlot(draw, days, today) {
+  const el = h('div', { class: 'chart-slot', 'data-sig': today + '|' + days.map(d => [d.date, d.built, d.relinked, d.runs, d.run_p50_s].join(',')).join(';') });
+  el._draw = () => el.replaceChildren(draw(days, Math.max(240, Math.floor(el.clientWidth)), today));
   return el;
 }
 
 function drawCharts() {
+  const a = document.activeElement;
+  const key = a && a.dataset ? a.dataset.key : null;
   document.querySelectorAll('.chart-slot').forEach(el => el._draw());
+  restoreFocus(key, false);
 }
+
+// A scrollable table wrapper that really overflows must be reachable by keyboard and named.
+function markScrollables() {
+  document.querySelectorAll('.table-scroll[data-label]').forEach(el => {
+    if (el.scrollWidth > el.clientWidth + 1) {
+      el.setAttribute('role', 'region');
+      el.setAttribute('aria-label', el.dataset.label);
+      el.setAttribute('tabindex', '0');
+    } else {
+      el.removeAttribute('role'); el.removeAttribute('aria-label'); el.removeAttribute('tabindex');
+    }
+  });
+}
+document.addEventListener('toggle', markScrollables, true);
 
 let resizeTimer = null;
 let lastWidth = innerWidth;
@@ -1052,8 +1361,13 @@ addEventListener('resize', () => {
   if (innerWidth === lastWidth) return;
   lastWidth = innerWidth;
   clearTimeout(resizeTimer);
-  resizeTimer = setTimeout(() => { hideTip(); drawCharts(); }, 150);
+  resizeTimer = setTimeout(() => { hideTip(); drawCharts(); markScrollables(); }, 150);
 });
+
+// The banners live in a role="status" region. Its content is only touched when the banner
+// text changes, because tick() calls this every second and every touch would be announced.
+let shownBanners = '';
+let shownGenerated = null;
 
 function buildBanners() {
   const out = [];
@@ -1069,23 +1383,23 @@ function buildBanners() {
         '. Some figures may be missing or wrong; reload the page to get the latest version.')));
   }
   if (gen && now() - gen > STALE_AFTER_S) {
+    // An absolute time: relative text would change every minute and be announced each time.
     out.push(h('div', { class: 'banner' }, h('span', { class: 'icon', 'aria-hidden': 'true', text: '⚠' }),
       h('span', null, h('strong', { text: 'Status data is stale. ' }),
-        'It was last updated ' + fmtAgo(snap.generated_at) + '. The sync node or its status exporter may be down; the figures below were true at that time.')));
+        'It was last updated ' + fmtStamp(gen) + '. The sync node or its status exporter may be down; the figures below were true at that time.')));
   }
-  const meta = { updated: null, footer: null };
-  if (gen) {
-    meta.updated = ['Updated ', h('span', { title: fmtWhen(snap.generated_at) }, fmtAgo(snap.generated_at))];
-    meta.footer = 'Data from ' + DATA_HOST + ' · schema ' + snap.schema + ', generated ' + fmtWhen(snap.generated_at);
-  }
-  return { nodes: out, meta };
+  return { nodes: out, key: out.map(n => n.textContent).join('\n'), generated: snap ? snap.generated_at : null };
 }
 
 function commitBanners(b) {
-  document.getElementById('banners').replaceChildren(...b.nodes);
-  if (b.meta.updated) {
-    document.getElementById('updated').replaceChildren(...b.meta.updated);
-    document.getElementById('footer-meta').textContent = b.meta.footer;
+  if (b.key !== shownBanners) {
+    document.getElementById('banners').replaceChildren(...b.nodes);
+    shownBanners = b.key;
+  }
+  if (b.generated && b.generated !== shownGenerated && ts(b.generated) !== null) {
+    shownGenerated = b.generated;
+    document.getElementById('updated').replaceChildren('Updated ', h('span', { title: fmtWhen(b.generated) }, liveAgo(b.generated)));
+    document.getElementById('footer-meta').textContent = 'Data from ' + DATA_HOST + ' · schema ' + snap.schema + ', generated ' + fmtWhen(b.generated);
   }
 }
 
@@ -1093,17 +1407,7 @@ function renderBanners() { commitBanners(buildBanners()); }
 
 function tick() {
   document.querySelectorAll('[data-live]').forEach(updateLive);
-  if (snap) {
-    const cur = snap.current;
-    const meter = document.querySelector('[data-meter]');
-    if (meter && cur && cur.previous_build && cur.phase_started_at) {
-      const ratio = (now() - ts(cur.phase_started_at)) / cur.previous_build.build_s;
-      meter.firstChild.style.width = Math.min(100, ratio * 100).toFixed(1) + '%';
-    }
-    renderBanners();
-  } else {
-    updateRetry();
-  }
+  if (snap) renderBanners(); else updateRetry();
 }
 
 // ---------------------------------------------------------------- loading and errors
@@ -1116,7 +1420,7 @@ function setPill(label, cls) {
 function renderSkeleton() {
   const line = (w, extra) => h('div', { class: 'sk-line' + (extra ? ' ' + extra : ''), style: 'width:' + w });
   const skCard = (span, title, ...body) => h('section', { class: 'card sk ' + span, 'aria-hidden': title ? null : 'true' },
-    title ? h('h2', { text: title }) : h('h2', null, line('40%', 'last')), ...body);
+    title ? cardHead(2, title) : h('div', { class: 'card-head' }, line('40%', 'last')), ...body);
   setPill('Loading', '');
   document.getElementById('app').replaceChildren(
     h('div', { class: 'grid' },
@@ -1125,7 +1429,7 @@ function renderSkeleton() {
         h('div', { class: 'sk-block' }, line('120px', 'tall'), line('90px', 'tall')),
         line('100%'), line('80%', 'last')),
       skCard('span-4', null, line('50%', 'tall'), line('100%'), line('100%'), line('70%', 'last'))),
-    h('div', { class: 'grid', style: 'margin-top:16px' },
+    h('div', { class: 'grid' },
       skCard('span-4', null, line('90%'), line('75%'), line('85%'), line('60%', 'last')),
       skCard('span-8', null, line('100%'), line('100%'), line('100%'), line('100%'), line('65%', 'last'))));
 }
@@ -1166,11 +1470,13 @@ function renderLoadError(f) {
   document.getElementById('app').replaceChildren(
     h('section', { class: 'card load-error' },
       h('div', { role: 'alert' },
-        h('h2', { text: 'Could not load the sync status' }),
+        h('div', { class: 'alert-head' },
+          h('span', { class: 'icon', 'aria-hidden': 'true', text: '⚠' }),
+          h('h2', { text: 'Could not load the sync status' })),
         h('p', { id: 'load-error-text', text: failureSentence(f) })),
       h('div', { class: 'url', text: DATA_URL.href }),
       h('div', { class: 'actions' },
-        h('button', { class: 'theme-btn', type: 'button', onclick: () => poll(true) }, 'Retry now'),
+        h('button', { class: 'theme-btn', type: 'button', 'data-key': 'retry', onclick: () => poll(true) }, 'Retry now'),
         h('span', { class: 'muted', id: 'retry-count' }))));
   updateRetry();
 }

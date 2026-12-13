@@ -180,12 +180,14 @@ Produced by `build_snapshot()`; about 25 KB raw (section 6.4). Only these fields
     {"entry": "rocker/r-ver:latest", "kind": "entry"}
   ],
   "next_remaining_entries": 136,
+  "next_basis": "last_run",   // optional; only when idle: next[] is the start of the latest run's list
   "recent": [{"image": "...", "outcome": "unchanged", "started_at": "...", "finished_at": "...",
               "duration_s": 0.8, "attempts": 1}],
   "recent_changes": [{"image": "...", "outcome": "built", "duration_s": 441.3, "manifest_s": 0.5,
                       "build_s": 380.2, "move_s": 7.9, "publish_s": 52.4, "compressed_bytes": 2100000000}],
   "failing": [{"image": "...", "outcome": "failed", "consecutive_failures": 12, "failing_since": "...",
                "last_success_at": "...", "last_failed_at": "...", "last_error": "HTTPError: 404 Client Error: ..."}],
+  "failing_total": 8,   // optional; all failing images before the limit. Order: recent failures first (newest failing_since first), then images that never succeeded
   "runs": [{"run_id": 957, "state": "completed", "started_at": "...", "finished_at": "...", "duration_s": 2412,
             "exit_code": 1, "checked": 1301, "unchanged": 1290, "built": 2, "relinked": 1, "failed": 8}],
   "stats": {
@@ -249,7 +251,7 @@ Content:
 1. Header: state pill (Running, Running with cleanup, Idle, Interrupted, Possibly stuck, plus Loading and Unavailable before the first data), "updated N ago", theme toggle.
 2. Current image: name, source entry and tag position, phase steps, a large live timer for the current phase, total time on the image, and a meter comparing the build so far with the last build of the same image.
 3. Run progress: elapsed, time left, entry progress bar, counts.
-4. Up next (grouped: the rest of the current wildcard, then later entries); recently published (with build, publish, size); failing images (last error under the name, how long it has failed, consecutive failed runs); all recent checks.
+4. Up next (grouped: the rest of the current wildcard, then later entries; when idle, "First up in the next run" lists the start of the latest run's list); recently published (with build, publish, size); failing images (last error under the name, how long it has failed, consecutive failed runs); all recent checks.
 5. Statistics with a 24 h / 7 d / 30 d switch: runs, median run time, images built, median build and publish times, failing images.
 6. Charts: images published per day (stacked built / linked) and median run duration per day, each with hover tooltips and a table view.
 7. Slowest builds, most rebuilt images, new list entries and time until available, recent runs.

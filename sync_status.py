@@ -736,8 +736,14 @@ def _failing(conn, now, latest_completed_id, current_run_id, limit):
             'last_failed_at': _iso(last['finished_at']),
             'last_error': last['error'],
         })
-    failing.sort(key=lambda f: (f['failing_since'] or '', f['image']))
-    return failing[:limit]
+    # Newest failures first (most actionable); images that never succeeded come last.
+    # Applied before the limit so that a long tail of old failures cannot push them out.
+    recent = sorted((f for f in failing if f['last_success_at']),
+                    key=lambda f: (f['failing_since'] or '', f['image']), reverse=True)
+    never = sorted((f for f in failing if not f['last_success_at']),
+                   key=lambda f: (f['failing_since'] or '', f['image']), reverse=True)
+    ordered = recent + never
+    return ordered[:limit], len(ordered)
 
 
 def _window_stats(conn, now, seconds):
@@ -824,6 +830,7 @@ def build_snapshot(conn, now=None, timer_interval=900, check_liveness=True,
         'recent': [],
         'recent_changes': [],
         'failing': [],
+        'failing_total': 0,
         'runs': [],
         'stats': {},
     }
@@ -982,6 +989,22 @@ def build_snapshot(conn, now=None, timer_interval=900, check_liveness=True,
         if current.get('possibly_stuck'):
             sync['possibly_stuck'] = True
 
+    # -- idle: the next run processes the latest run's list in order ----------
+    if not running:
+        listed = conn.execute(
+            "SELECT entry, n_tags FROM run_entries WHERE run_id = ? ORDER BY idx",
+            (run_id,)).fetchall()
+        if listed:
+            upcoming = []
+            for row in listed[:next_limit]:
+                item = {'entry': row['entry'], 'kind': 'wildcard' if '*' in row['entry'] else 'entry'}
+                if item['kind'] == 'wildcard' and row['n_tags'] is not None:
+                    item['last_tag_count'] = row['n_tags']
+                upcoming.append(item)
+            snap['next'] = upcoming
+            snap['next_remaining_entries'] = len(listed)
+            snap['next_basis'] = 'last_run'
+
     # -- recent activity -----------------------------------------------------
     snap['recent'] = [_image_row(r) for r in conn.execute(
         "SELECT * FROM image_runs WHERE finished_at IS NOT NULL AND outcome NOT IN ('aborted', 'expanded') "
@@ -989,8 +1012,8 @@ def build_snapshot(conn, now=None, timer_interval=900, check_liveness=True,
     snap['recent_changes'] = [_image_row(r, detail=True) for r in conn.execute(
         "SELECT * FROM image_runs WHERE outcome IN ('built', 'relinked') "
         "ORDER BY finished_at DESC, id DESC LIMIT ?", (recent_limit,))]
-    snap['failing'] = _failing(conn, now, latest_completed['run_id'] if latest_completed else None,
-                               run_id, failing_limit)
+    snap['failing'], snap['failing_total'] = _failing(
+        conn, now, latest_completed['run_id'] if latest_completed else None, run_id, failing_limit)
 
     runs = []
     for r in conn.execute("SELECT * FROM runs ORDER BY run_id DESC LIMIT ?", (runs_limit,)):
