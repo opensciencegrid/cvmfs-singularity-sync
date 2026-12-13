@@ -1,0 +1,23 @@
+name: Status interface tests
+on:
+  push:
+    paths: ['sync_status.py', 'cvmfs-sync-status', 'cvmfs-singularity-sync', 'status/**', 'tests/**',
+            'status-s3-cors.json', '.github/workflows/status-tests.yml']
+  pull_request:
+    paths: ['sync_status.py', 'cvmfs-sync-status', 'cvmfs-singularity-sync', 'status/**', 'tests/**',
+            'status-s3-cors.json', '.github/workflows/status-tests.yml']
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - run: pip install requests furl sqlitedict boto3 moto
+      - run: python -m unittest discover -s tests -v
+      # Downloads the Chart.js version named in status/index.html from the npm registry and fails
+      # if the integrity hash in the page is not the sha384 of dist/chart.umd.min.js.
+      - name: Check the Chart.js integrity hash in the dashboard
+        run: status/check_chartjs_sri.sh

@@ -10,3 +10,11 @@ docker-creds.json
 johntest
 johntest2
 venv/
+demo-screenshots/
+
+# Dashboard demo and review artifacts: never commit these.
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.png
+.impeccable/

@@ -1,0 +1,20 @@
+[Unit]
+Description=Export cvmfs-singularity-sync status to S3
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Reads /var/lib/cvmfs-singularity-sync/status.sqlite, writes status.json and the
+# dashboard to /var/lib/cvmfs-singularity-sync/public, then uploads status.json to S3
+# (always) and index.html (unless STATUS_S3_UPLOAD_DASHBOARD=0).
+# Bucket, endpoint and credentials come from the environment file; see
+# status-s3.env.example.  Without STATUS_S3_BUCKET it only writes locally.
+ExecStart=/home/cse496/bbockelm/cvmfs-singularity-sync/cvmfs-sync-status export
+EnvironmentFile=-/etc/cvmfs-singularity-sync/status-s3.env
+WorkingDirectory=/home/cse496/bbockelm/cvmfs-singularity-sync
+User=bbockelm
+StateDirectory=cvmfs-singularity-sync
+Nice=19
+TimeoutStartSec=120
+Environment=PYTHONUNBUFFERED=1

@@ -1,0 +1,3092 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<meta name="cvmfs-sync-status-url" content="status.json">
+<title>CVMFS Singularity Sync status</title>
+<link rel="icon" id="favicon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2016%2016%22%3E%3Ccircle%20cx%3D%228%22%20cy%3D%228%22%20r%3D%226%22%20fill%3D%22%23858585%22%2F%3E%3C%2Fsvg%3E">
+<!--
+  Read-only status dashboard for cvmfs-singularity-sync.
+
+  A static page: it fetches status.json (written and uploaded by
+  `cvmfs-sync-status export`) every 30 seconds and renders it.  When status.json
+  names an entries.json (entries_url, relative to status.json) the search box
+  fetches it on first use to look up any image on the list.  The URL comes
+  from the cvmfs-sync-status-url meta tag above, resolved against this page;
+  the default "status.json" means the same directory.  When the page is hosted
+  elsewhere (GitHub Pages) the tag holds the absolute URL of the data and that
+  host needs a CORS rule for this page's origin.  There is no API and nothing
+  to write to.  All data is inserted with textContent, never as HTML.
+
+  The two charts are drawn by Chart.js, the only thing the page loads from elsewhere: one script tag
+  at the end of the page, from cdn.jsdelivr.net, pinned to a version and checked with a
+  Subresource Integrity hash.  The page works without it (the charts fall back to their tables).
+-->
+<style>
+  :root {
+    color-scheme: light;
+    --page: #f9f9f9;
+    --surface: #ffffff;
+    --ink: #191919;
+    --ink-2: #666666;
+    --grid: #e7e7e7;
+    --baseline: #c2c2c2;
+    --border: rgba(11, 11, 11, 0.10);
+    --wash: rgba(11, 11, 11, 0.035);
+    --series-1: #257de0;
+    --series-2: #c9570f;
+    --track: #cce3fd;
+    --good: #0aac23;
+    --warning: #fbb315;
+    --serious: #f18a59;
+    --critical: #dc3c3d;
+    --neutral: #858585;
+    --warn-wash: #fff5dc;
+    --crit-wash: #fdeded;
+    --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+    --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    /* Type scale: seven UI steps plus one large numeral. Nothing else sets a font size. */
+    --fs-1: 11px;
+    --fs-2: 12px;
+    --fs-3: 13px;
+    --fs-4: 14px;
+    --fs-5: 16px;
+    --fs-6: 20px;
+    --fs-7: 26px;
+    --fs-hero: 52px;
+    /* Minimum size of anything you can press: 32px with a mouse, 44px on touch screens. */
+    --target: 32px;
+    /* The one primary button ("Retry now"): 36px with a mouse, 44px on touch screens. */
+    --target-primary: 36px;
+  }
+  @media (pointer: coarse) { :root { --target: 44px; --target-primary: 44px; } }
+  @media (max-width: 760px) { :root { --fs-hero: 44px; } }
+  @media (prefers-color-scheme: dark) {
+    :root:where(:not([data-theme="light"])) {
+      color-scheme: dark;
+      --page: #0b0b0b;
+      --surface: #191919;
+      --ink: #efefef;
+      --ink-2: #9c9c9c;
+      --grid: #303030;
+      --baseline: #474747;
+      --border: rgba(255, 255, 255, 0.10);
+      --wash: rgba(255, 255, 255, 0.045);
+      --series-1: #338ced;
+      --series-2: #e76624;
+      --track: #0e3d7e;
+      --neutral: #6e6e6e;
+      --warn-wash: #2a2210;
+      --crit-wash: #2c1515;
+    }
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --page: #0b0b0b;
+    --surface: #191919;
+    --ink: #efefef;
+    --ink-2: #9c9c9c;
+    --grid: #303030;
+    --baseline: #474747;
+    --border: rgba(255, 255, 255, 0.10);
+    --wash: rgba(255, 255, 255, 0.045);
+    --series-1: #338ced;
+    --series-2: #e76624;
+    --track: #0e3d7e;
+    --neutral: #6e6e6e;
+    --warn-wash: #2a2210;
+    --crit-wash: #2c1515;
+  }
+
+  * { box-sizing: border-box; }
+  html, body { margin: 0; }
+  body {
+    background: var(--page);
+    color: var(--ink);
+    font: var(--fs-4)/1.45 var(--sans);
+    -webkit-font-smoothing: antialiased;
+  }
+  :focus-visible { outline: 2px solid var(--series-1); outline-offset: 2px; }
+  .sr-only {
+    position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; border: 0;
+    overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap;
+  }
+  [hidden], .filtered { display: none !important; }
+  /* Live and changing numerals keep a fixed width, so a ticking timer does not jitter. */
+  .hero, .secondary-figure, .tile .v, .count .v, [data-live], .meter-label, .ta-caption, .ta-labels {
+    font-variant-numeric: tabular-nums;
+  }
+  /* Where a link points to (#failing, #fail-...), the target is highlighted. */
+  :target, .target-hl { scroll-margin-top: 16px; }
+  .card:target, .card.target-hl, .frow:target, .frow.target-hl {
+    outline: 2px solid var(--series-1); outline-offset: 2px;
+  }
+  .frow:target, .frow.target-hl { background: var(--wash); }
+  .wrap { max-width: 1360px; margin: 0 auto; padding: 20px 24px 40px; }
+
+  /* Header */
+  header.top {
+    display: flex; align-items: center; justify-content: space-between; gap: 16px;
+    flex-wrap: wrap; margin-bottom: 16px;
+  }
+  .title h1 { font-size: var(--fs-6); font-weight: 650; margin: 0; letter-spacing: -0.01em; }
+  .title .sub { color: var(--ink-2); font-size: var(--fs-3); }
+  .top-right { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; color: var(--ink-2); font-size: var(--fs-3); }
+  #updated:empty { display: none; }
+  #pause-note:empty { display: none; }
+  #pause-note { font-size: var(--fs-2); color: var(--ink); }
+  .theme-btn {
+    font: inherit; font-size: var(--fs-2); color: var(--ink-2); background: transparent;
+    border: 1px solid var(--border); border-radius: 999px; padding: 3px 12px; cursor: pointer;
+    min-height: var(--target);
+  }
+  .theme-btn:hover { background: var(--wash); }
+  .theme-btn[aria-pressed="true"] { background: var(--wash); color: var(--ink); font-weight: 600; }
+  /* The one primary button: filled, 14px text. */
+  .btn-primary {
+    font: inherit; font-size: var(--fs-4); font-weight: 600; color: var(--page); background: var(--ink);
+    border: 1px solid var(--ink); border-radius: 8px; padding: 0 18px; min-height: var(--target-primary);
+    cursor: pointer;
+  }
+  .btn-primary:hover { opacity: 0.88; }
+
+  .pill {
+    display: inline-flex; align-items: center; gap: 7px; padding: 4px 11px 4px 9px;
+    border-radius: 999px; border: 1px solid var(--border); background: var(--surface);
+    font-weight: 600; font-size: var(--fs-3); color: var(--ink);
+  }
+  .dot { width: 9px; height: 9px; border-radius: 50%; flex: none; display: inline-block; background: var(--neutral); }
+  .dot.good { background: var(--good); }
+  .dot.warning { background: var(--warning); }
+  .dot.critical { background: var(--critical); }
+  /* A few pulses after each data refresh (the pill is rebuilt on every refresh), then still. */
+  .dot.pulse { animation: pulse 2s ease-out 3; }
+  @keyframes pulse {
+    0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--good) 45%, transparent); }
+    70% { box-shadow: 0 0 0 7px color-mix(in srgb, var(--good) 0%, transparent); }
+    100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--good) 0%, transparent); }
+  }
+  @media (prefers-reduced-motion: reduce) { .dot.pulse { animation: none; } }
+
+  /* Live region for the stale-data and could-not-refresh banners. */
+  .banner {
+    display: flex; gap: 10px; align-items: flex-start; padding: 10px 14px; border-radius: 10px;
+    margin-bottom: 16px; border: 1px solid var(--border); background: var(--warn-wash);
+  }
+  .banner.critical { background: var(--crit-wash); }
+  .banner .icon { flex: none; margin-top: 1px; }
+  /* The refresh-failure banner is followed by a line that carries the changing age and the
+     countdown, which stay out of the live region that announces the banner. */
+  #banners:empty { display: none; }
+  #banners .banner.joined { margin-bottom: 0; border-bottom-left-radius: 0; border-bottom-right-radius: 0; border-bottom: 0; }
+  #banner-extra {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 0 14px 12px 38px;
+    margin-bottom: 16px; background: var(--crit-wash); border: 1px solid var(--border); border-top: 0;
+    border-radius: 0 0 10px 10px;
+  }
+  #banner-extra[hidden] { display: none; }
+
+  /* Loading skeleton and first-load error */
+  .sk-line {
+    height: 12px; border-radius: 6px; margin: 0 0 12px;
+    background: linear-gradient(90deg, var(--wash) 0%, var(--grid) 50%, var(--wash) 100%);
+    background-size: 200% 100%; animation: shimmer 1.6s ease-in-out infinite;
+  }
+  .sk-line.tall { height: 40px; border-radius: 8px; }
+  .sk-line.last { margin-bottom: 0; }
+  .sk-block { display: flex; gap: 28px; margin: 18px 0 14px; }
+  .sk-block .sk-line { margin: 0; }
+  @keyframes shimmer { 0% { background-position: 100% 0; } 100% { background-position: -100% 0; } }
+  @media (prefers-reduced-motion: reduce) { .sk-line { animation: none; } }
+  /* Same treatment as the banners: a tinted card, no coloured edge. */
+  .card.load-error { background: var(--crit-wash); border-radius: 10px; }
+  .card.load-error .alert-head { display: flex; gap: 10px; align-items: baseline; margin-bottom: 8px; }
+  .card.load-error h2 { font-size: var(--fs-5); font-weight: 650; color: var(--ink); margin: 0; }
+  .card.load-error p { margin: 0 0 10px; max-width: 80ch; }
+  .card.load-error h3 { font-size: var(--fs-3); font-weight: 600; color: var(--ink-2); margin: 14px 0 6px; }
+  .card.load-error .url {
+    font-family: var(--mono); font-size: var(--fs-2); overflow-wrap: anywhere; background: var(--wash);
+    border-radius: 8px; padding: 8px 10px; margin: 0 0 12px;
+  }
+  .card.load-error .actions { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+  .card.load-error .origin { font-size: var(--fs-2); color: var(--ink-2); margin: 0 0 12px; }
+
+  /* Grid */
+  #app > * + * { margin-top: 16px; }
+  #app > .tier-head { margin-top: 36px; }
+  #app > .calm { margin-top: 0; }
+  .grid { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 16px; }
+  .span-4 { grid-column: span 4; } .span-5 { grid-column: span 5; } .span-6 { grid-column: span 6; }
+  .span-7 { grid-column: span 7; } .span-8 { grid-column: span 8; } .span-12 { grid-column: span 12; }
+  @media (max-width: 1100px) {
+    .span-4, .span-5, .span-7 { grid-column: span 6; }
+    .span-8 { grid-column: span 12; }
+  }
+  @media (max-width: 760px) {
+    .grid > * { grid-column: span 12 !important; }
+    .wrap { padding: 14px 12px 32px; }
+  }
+
+  /* Search: a field and, once something is typed, a panel with one line per match. */
+  .search { margin-bottom: 16px; }
+  .search label { display: block; font-size: var(--fs-3); font-weight: 600; margin-bottom: 6px; }
+  .search-row { display: flex; gap: 8px; align-items: center; }
+  .search input {
+    flex: 1; min-width: 0; font: inherit; font-size: var(--fs-5); color: var(--ink); background: var(--surface);
+    border: 1px solid var(--baseline); border-radius: 8px; padding: 0 12px; min-height: 44px;
+  }
+  .search input:disabled { background: var(--wash); }
+  .search input::placeholder { color: var(--ink-2); opacity: 1; }
+  .search input::-webkit-search-cancel-button { display: none; }
+  #search-panel {
+    margin-top: 10px; padding: 12px 16px; background: var(--surface); border: 1px solid var(--border);
+    border-radius: 12px;
+  }
+  #search-count { font-weight: 600; margin: 0 0 6px; }
+  #search-note { color: var(--ink-2); font-size: var(--fs-2); margin: 0 0 8px; }
+  #search-note:empty { display: none; }
+  #search-list { list-style: none; margin: 0; padding: 0; }
+  #search-list > li { padding: 8px 0; border-top: 1px solid var(--grid); }
+  #search-list > li:first-child { border-top: 0; }
+  #search-list .m-name { font-family: var(--mono); font-size: var(--fs-2); overflow-wrap: anywhere; display: flex; gap: 6px; align-items: baseline; }
+  #search-list .m-name .mark { flex: none; position: relative; top: 1px; }
+  #search-list .m-status { font-size: var(--fs-3); margin-top: 2px; }
+  #search-list .m-path { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin-top: 4px; }
+  #search-list .more { color: var(--ink-2); font-size: var(--fs-3); }
+  .path { font-family: var(--mono); font-size: var(--fs-2); color: var(--ink); overflow-wrap: anywhere; }
+  .btn-copy {
+    font: inherit; font-size: var(--fs-2); color: var(--ink); background: transparent; cursor: pointer;
+    border: 1px solid var(--baseline); border-radius: 8px; padding: 0 12px; min-height: var(--target);
+  }
+  .btn-copy:hover { background: var(--wash); }
+
+  /* Two tiers: what needs attention (full contrast, first), then History (quieter, last). */
+  .calm { display: flex; align-items: center; gap: 8px; margin: 0; color: var(--ink-2); font-size: var(--fs-3); }
+  .tier h2, .tier-head { font-size: var(--fs-5); font-weight: 650; margin: 0 0 10px; }
+  .tier.attention { background: var(--surface); border: 1px solid var(--ink); border-radius: 12px; padding: 14px 18px 16px; }
+  .alerts { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+  .alert { display: flex; gap: 10px; align-items: flex-start; padding: 10px 14px; border-radius: 10px; background: var(--warn-wash); }
+  .alert.critical { background: var(--crit-wash); }
+  .alert .icon { flex: none; margin-top: 1px; }
+  .alert .body { min-width: 0; }
+  .alert ul { margin: 6px 0 0; padding-left: 18px; }
+  .alert li { margin: 2px 0; overflow-wrap: anywhere; }
+  .alert code { font-family: var(--mono); font-size: var(--fs-2); }
+  .tier-head { color: var(--ink-2); font-weight: 600; }
+  .quiet .card { background: transparent; }
+  .quiet .card-head h3, .quiet .section-head h3 { font-weight: 500; }
+
+  .card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+    padding: 18px 20px; min-width: 0;
+  }
+  /* Card title (h2 or h3) with its side note as a sibling, so headings read as the title only. */
+  .card-head {
+    display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin: 0 0 12px;
+  }
+  .card-head h2, .card-head h3 { font-size: var(--fs-3); font-weight: 600; color: var(--ink-2); margin: 0; }
+  .card-head .aside { font-weight: 400; font-size: var(--fs-2); color: var(--ink-2); text-align: right; }
+  .section-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    margin: 28px 0 12px;
+  }
+  .section-head h2, .section-head h3 { font-size: var(--fs-5); font-weight: 650; margin: 0; }
+  /* History cards on phones are closed by default; the summary is the card title. */
+  details.hist > summary {
+    cursor: pointer; display: flex; align-items: baseline; justify-content: space-between; gap: 8px;
+    min-height: var(--target); list-style: none;
+  }
+  details.hist > summary::-webkit-details-marker { display: none; }
+  details.hist > summary::before { content: ""; flex: none; width: 7px; height: 7px; margin-right: 2px; align-self: center;
+    border-right: 2px solid var(--ink-2); border-bottom: 2px solid var(--ink-2); transform: rotate(-45deg); }
+  details.hist[open] > summary::before { transform: rotate(45deg); }
+  details.hist > summary h3 { font-size: var(--fs-3); font-weight: 600; color: var(--ink-2); margin: 0; flex: 1; }
+  details.hist[open] > summary { margin-bottom: 8px; }
+  .muted { color: var(--ink-2); }
+  .small { font-size: var(--fs-2); }
+  .mono { font-family: var(--mono); font-size: var(--fs-2); }
+  .num { font-variant-numeric: tabular-nums; }
+  .na { color: var(--ink-2); font-weight: 400; }
+  .empty { color: var(--ink-2); padding: 8px 0; }
+
+  /* Current image */
+  .image-name {
+    font-family: var(--mono); font-size: var(--fs-6); font-weight: 600; line-height: 1.3;
+    overflow-wrap: anywhere; word-break: normal; margin: 2px 0 4px;
+  }
+  .narrow-only { display: none; }
+  @media (max-width: 760px) {
+    .image-name { font-size: var(--fs-5); }
+    .hero-row { gap: 14px 28px; }
+    .opt { display: none; }
+    .narrow-only { display: block; }
+    .wide-only { display: none; }
+  }
+  .meta-line { color: var(--ink-2); font-size: var(--fs-3); }
+  .meta-line > span + span::before { content: "·"; margin: 0 7px; color: var(--baseline); }
+  .hero-row { display: flex; align-items: flex-end; gap: 28px; flex-wrap: wrap; margin: 18px 0 8px; }
+  .hero { font-size: var(--fs-hero); font-weight: 600; line-height: 1; letter-spacing: -0.02em; }
+  .hero-caption { color: var(--ink-2); font-size: var(--fs-3); margin-top: 6px; }
+  .secondary-figure { font-size: var(--fs-6); font-weight: 600; }
+  .secondary-figure.lg { font-size: var(--fs-7); }
+  .fig-row { display: flex; gap: 12px 36px; flex-wrap: wrap; margin-top: 18px; }
+  .next-line { color: var(--ink-2); font-size: var(--fs-3); margin: 18px 0 0; max-width: 90ch; }
+
+  .steps { display: flex; gap: 6px; flex-wrap: wrap; margin: 14px 0 0; padding: 0; list-style: none; }
+  .step {
+    display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs-2); color: var(--ink-2);
+    padding: 3px 10px 3px 8px; border-radius: 999px; border: 1px solid var(--border);
+  }
+  .step .dot { width: 7px; height: 7px; background: transparent; border: 1.5px solid var(--baseline); }
+  .step.done .dot { background: var(--ink-2); border-color: var(--ink-2); }
+  .step.now { color: var(--ink); font-weight: 600; border-color: var(--series-1); }
+  .step.now .dot { background: var(--series-1); border-color: var(--series-1); }
+
+  .meter { height: 8px; border-radius: 999px; background: var(--track); overflow: hidden; }
+  .meter > div { height: 100%; border-radius: 999px; background: var(--series-1); }
+  .meter-label { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 12px; font-size: var(--fs-2); color: var(--ink-2); margin-top: 6px; }
+  .meter-label > span:last-child { white-space: nowrap; }
+
+  /* Comparison of the build so far with the last build: a time axis, not a progress bar. */
+  .ta { margin-top: 16px; --ta-color: var(--series-1); }
+  .ta[data-level="warning"] { --ta-color: var(--warning); }
+  .ta[data-level="critical"] { --ta-color: var(--critical); }
+  .ta-line { position: relative; height: 22px; margin: 0 6px; }
+  .ta-line::before { content: ""; position: absolute; left: 0; right: 0; top: 10px; height: 2px; background: var(--baseline); border-radius: 1px; }
+  .ta-tick { position: absolute; top: 3px; width: 2px; height: 16px; margin-left: -1px; background: var(--ink-2); border-radius: 1px; }
+  .ta-end { position: absolute; top: 5px; width: 2px; height: 12px; background: var(--baseline); right: 0; }
+  .ta-now {
+    position: absolute; top: 4px; width: 14px; height: 14px; margin-left: -7px; border-radius: 50%;
+    background: var(--ta-color); border: 2px solid var(--ink);
+  }
+  .ta-labels { position: relative; height: 18px; margin: 0 6px; font-size: var(--fs-2); color: var(--ink-2); }
+  .ta-labels > span { position: absolute; top: 0; white-space: nowrap; }
+  .ta-labels .r { right: 0; }
+  .ta-caption { margin-top: 6px; font-size: var(--fs-3); color: var(--ink); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .ta-caption .dot { background: var(--ta-color); border: 1px solid var(--ink); }
+  .ta-caption .ta-state { color: var(--ink-2); font-size: var(--fs-2); }
+
+  .counts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 16px; margin-top: 16px; }
+  .count .v { font-size: var(--fs-6); font-weight: 600; }
+  .count .l { font-size: var(--fs-2); color: var(--ink-2); display: flex; align-items: flex-start; gap: 6px; }
+  .count .l .mark { margin-top: 3px; }
+  .count .l a, .count .v a { color: inherit; }
+  .count .more-l { font-size: var(--fs-2); color: var(--ink-2); grid-column: 1 / -1; }
+
+  /* Lists and tables */
+  table { width: 100%; border-collapse: collapse; }
+  th {
+    text-align: left; font-weight: 500; font-size: var(--fs-2); color: var(--ink-2);
+    padding: 0 10px 8px 0; border-bottom: 1px solid var(--grid); white-space: nowrap;
+  }
+  /* Column headers that exist for screen readers only. */
+  thead.vh th { padding: 0; border: 0; height: 0; line-height: 0; overflow: hidden; }
+  th.group-head {
+    padding: 14px 0 6px; border-bottom: 0; white-space: normal; font-weight: 600;
+  }
+  td { padding: 7px 10px 7px 0; border-bottom: 1px solid var(--grid); vertical-align: top; }
+  tr:last-child td { border-bottom: none; }
+  td.r, th.r { text-align: right; }
+  /* One rule for every name column: names wrap (anywhere) and are never cut, because the tag,
+     the most distinguishing part, is at the end. */
+  td.img { width: 100%; min-width: 0; }
+  td.img > div { overflow-wrap: anywhere; font-family: var(--mono); font-size: var(--fs-2); }
+  td.img .mark { margin-right: 6px; vertical-align: -1px; }
+  td.img > div.sub { font-family: var(--sans); font-size: var(--fs-2); color: var(--ink-2); margin-top: 2px; }
+  .nowrap, .norec { white-space: nowrap; }
+  @media (max-width: 760px) { .norec { white-space: normal; width: 8.5em; } }
+  .table-scroll { overflow-x: auto; }
+
+  .outcome { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+  .mark { width: 9px; height: 9px; border-radius: 50%; flex: none; display: inline-block; }
+  .mark.built { background: var(--series-1); }
+  .mark.relinked { background: var(--series-2); }
+  .mark.unchanged, .mark.verified { background: transparent; border: 1.5px solid var(--neutral); }
+  .mark.failed, .mark.expand_failed, .mark.aborted {
+    width: 11px; height: 11px; border-radius: 3px; background: var(--critical); position: relative;
+  }
+  .mark.failed::after, .mark.expand_failed::after, .mark.aborted::after {
+    content: ""; position: absolute; left: 3px; right: 3px; top: 5px; height: 1.5px; background: #fff;
+  }
+  .mark.aborted { background: var(--warning); }
+  .mark.aborted::after { background: #0b0b0b; }
+
+  ol.next { list-style: none; margin: 0; padding: 0; counter-reset: n; }
+  ol.next li {
+    counter-increment: n; display: flex; gap: 10px; align-items: baseline;
+    padding: 6px 0; border-bottom: 1px solid var(--grid); min-width: 0;
+  }
+  ol.next li:last-child { border-bottom: none; }
+  ol.next li.group {
+    counter-increment: none; display: block; border-bottom: none; padding: 10px 0 2px;
+    font-size: var(--fs-2); color: var(--ink-2);
+  }
+  ol.next li.group:first-child { padding-top: 0; }
+  ol.next li.group .mono { font-size: var(--fs-2); color: var(--ink); }
+  ol.next li.group::before, ol.next li.more::before { content: ""; }
+  /* The "and N more tags" row counts N positions (its inline counter-increment), so the next
+     row shows its true place in the queue. */
+  ol.next li.more { color: var(--ink-2); font-size: var(--fs-2); }
+  .stuck-note { margin: 0 0 8px; color: var(--ink); font-weight: 600; font-size: var(--fs-3); }
+  ol.next li::before { content: counter(n); color: var(--ink-2); font-size: var(--fs-2); width: 16px; text-align: right; flex: none; }
+  ol.next .name { font-family: var(--mono); font-size: var(--fs-2); overflow-wrap: anywhere; flex: 1; min-width: 0; }
+  .tag-chip {
+    font-size: var(--fs-1); color: var(--ink-2); border: 1px solid var(--border); border-radius: 999px;
+    padding: 0 7px; white-space: nowrap; flex: none;
+  }
+
+  /* Stats */
+  .seg { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--surface); }
+  .seg button {
+    font: inherit; font-size: var(--fs-2); padding: 4px 12px; border: 0; background: transparent; color: var(--ink-2); cursor: pointer;
+    min-height: var(--target);
+  }
+  .seg button + button { border-left: 1px solid var(--border); }
+  .seg button[aria-pressed="true"] { background: var(--wash); color: var(--ink); font-weight: 600; }
+  .seg button:focus-visible { outline-offset: -2px; }
+  .tiles-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin: 0 0 12px; font-size: var(--fs-3); color: var(--ink-2); }
+  .tiles { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 16px; }
+  .tile.now { border-style: dashed; }
+  .tile .s a { color: inherit; }
+  @media (max-width: 1100px) { .tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+  @media (max-width: 560px) { .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .tile .l { font-size: var(--fs-2); color: var(--ink-2); }
+  .tile .v { font-size: var(--fs-7); font-weight: 600; margin-top: 4px; letter-spacing: -0.01em; }
+  .tile .s { font-size: var(--fs-2); color: var(--ink-2); margin-top: 2px; }
+
+  .chart-slot { min-height: 220px; }
+  .chart-slot[data-state="failed"] { min-height: 0; }
+  .chart-box { position: relative; height: 220px; }
+  .chart-box canvas { display: block; }
+  .chart-fallback { font-size: var(--fs-2); color: var(--ink-2); margin: 0; }
+  .chart-intro { margin-bottom: 6px; }
+  @media (min-width: 761px) { .chart-intro { min-height: 4.4em; } }
+  .legend { display: flex; gap: 14px; font-size: var(--fs-2); color: var(--ink-2); margin-bottom: 4px; }
+  .legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .legend.marks { flex-wrap: wrap; margin: 0 0 8px; }
+  .legend.marks .mark { margin: 0; }
+  .recent-summary { margin: 0 0 6px; }
+  .outcome-text { font-size: var(--fs-2); }
+  .legend i { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+  .chart-note { font-size: var(--fs-2); color: var(--ink-2); margin: 0; max-width: 70ch; }
+  details.table-view { margin-top: 8px; font-size: var(--fs-2); color: var(--ink-2); }
+  details.table-view summary {
+    cursor: pointer; min-height: var(--target); padding: 7px 0; display: list-item;
+  }
+  @media (pointer: coarse) { details.table-view summary { padding: 13px 0; } }
+  details.table-view table { margin-top: 8px; font-size: var(--fs-2); }
+  details.table-view td, details.table-view th { padding: 3px 10px 3px 0; }
+
+  .barlist .row { display: grid; grid-template-columns: minmax(0, 1fr); gap: 3px; padding: 6px 0; }
+  .barlist .name { font-family: var(--mono); font-size: var(--fs-2); overflow-wrap: anywhere; }
+  .barlist .bar { display: flex; align-items: center; gap: 8px; }
+  .barlist .bar > div { height: 8px; border-radius: 0 4px 4px 0; background: var(--series-1); min-width: 2px; }
+  .barlist .bar > span { font-size: var(--fs-2); font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+  .state-badge { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+  .state-badge .sub-n { color: var(--ink-2); font-size: var(--fs-2); }
+  .cell-sub { display: block; color: var(--ink-2); font-size: var(--fs-1); white-space: nowrap; }
+
+  /* Failing images and the rows that can be opened */
+  ul.frows { list-style: none; margin: 0; padding: 0; }
+  .frow { border-top: 1px solid var(--grid); padding: 8px 0; border-radius: 8px; }
+  ul.frows > .frow:first-child { border-top: 0; }
+  .frow.new { background: var(--crit-wash); border-top-color: transparent; padding: 8px 10px; margin: 4px 0; }
+  .frow-main { display: flex; align-items: baseline; justify-content: space-between; gap: 6px 16px; flex-wrap: wrap; }
+  .frow-main .meta { color: var(--ink-2); font-size: var(--fs-2); white-space: nowrap; }
+  .cause { font-size: var(--fs-3); color: var(--ink); margin: 2px 0 0 22px; max-width: 90ch; }
+  .group-head { font-size: var(--fs-3); font-weight: 600; margin: 14px 0 4px; display: flex; align-items: center; gap: 8px; }
+  .group-head.crit { color: var(--ink); }
+  details.never > summary { cursor: pointer; font-size: var(--fs-3); font-weight: 600; min-height: var(--target); display: flex; align-items: center; margin-top: 8px; }
+  details.never[open] > summary { margin-bottom: 4px; }
+  .disc {
+    font: inherit; color: inherit; background: transparent; border: 0; padding: 4px 0; cursor: pointer; text-align: left;
+    display: inline-flex; align-items: baseline; gap: 8px; min-width: 0; max-width: 100%; min-height: var(--target);
+  }
+  .disc .name { font-family: var(--mono); font-size: var(--fs-2); overflow-wrap: anywhere; }
+  .disc .mark { align-self: center; }
+  .chev {
+    flex: none; width: 7px; height: 7px; align-self: center; margin: 0 4px 0 2px;
+    border-right: 2px solid var(--ink-2); border-bottom: 2px solid var(--ink-2); transform: rotate(-45deg);
+  }
+  .disc[aria-expanded="true"] .chev { transform: rotate(45deg); }
+  .detail { margin: 4px 0 6px 22px; padding: 10px 12px; background: var(--wash); border-radius: 8px; font-size: var(--fs-2); }
+  .detail dl { margin: 0; display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 14px; }
+  .detail dt { color: var(--ink-2); }
+  .detail dd { margin: 0; overflow-wrap: anywhere; }
+  .detail .raw { font-family: var(--mono); color: var(--ink-2); }
+  .detail .pathrow { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+  tr.detail-row > td { padding: 0 0 8px; border-bottom: 1px solid var(--grid); }
+  tr.detail-row .detail { margin-left: 0; }
+  tr.has-detail > td { border-bottom-color: transparent; }
+
+  /* Recently added to the list */
+  ul.added { list-style: none; margin: 0; padding: 0; }
+  ul.added > li { padding: 8px 0; border-top: 1px solid var(--grid); }
+  ul.added > li:first-child { border-top: 0; }
+  ul.added .name { font-family: var(--mono); font-size: var(--fs-2); overflow-wrap: anywhere; }
+  ul.added .sub { font-size: var(--fs-2); color: var(--ink-2); margin-top: 2px; }
+  ul.added .sub strong { color: var(--ink); font-weight: 600; }
+  .filter-empty { margin: 0; }
+
+  #tip {
+    position: fixed; pointer-events: none; z-index: 10; background: var(--surface); color: var(--ink);
+    border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: var(--fs-2);
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12); display: none; min-width: 120px;
+  }
+  #tip .t { font-weight: 600; margin-bottom: 4px; }
+  #tip .r { display: flex; justify-content: space-between; gap: 14px; }
+  #tip .r span:first-child { display: inline-flex; align-items: center; gap: 6px; color: var(--ink-2); }
+
+  footer { margin-top: 28px; color: var(--ink-2); font-size: var(--fs-2); display: flex; flex-direction: column; gap: 10px; }
+  footer .foot-row { display: flex; justify-content: space-between; gap: 8px 16px; flex-wrap: wrap; align-items: center; }
+  footer nav { display: flex; gap: 4px 16px; flex-wrap: wrap; }
+  footer nav a { display: inline-flex; align-items: center; min-height: var(--target); }
+  details.glossary > summary { cursor: pointer; min-height: var(--target); display: flex; align-items: center; width: max-content; max-width: 100%; }
+  details.glossary dl { margin: 4px 0 0; display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 16px; max-width: 100ch; }
+  details.glossary dt { font-weight: 600; color: var(--ink); }
+  details.glossary dd { margin: 0; }
+  @media (max-width: 760px) { details.glossary dl { grid-template-columns: minmax(0, 1fr); gap: 0; } details.glossary dd { margin-bottom: 8px; } }
+  a { color: inherit; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <div class="title">
+      <h1>CVMFS Singularity Sync</h1>
+      <div class="sub" id="repo">singularity.opensciencegrid.org</div>
+    </div>
+    <div class="top-right">
+      <span id="updated"></span>
+      <button class="theme-btn" id="pause" type="button" aria-pressed="false" hidden>Pause updates</button>
+      <span id="pause-note" role="status"></span>
+      <span id="state-pill" role="status"><span class="pill" aria-hidden="true"><i class="dot" aria-hidden="true"></i>Loading</span><span class="sr-only"></span></span>
+      <button class="theme-btn" id="theme" type="button" title="Switch colour theme">Theme: auto</button>
+    </div>
+  </header>
+  <div class="search" role="search">
+    <label for="q">Find an image or list entry</label>
+    <div class="search-row">
+      <input id="q" type="search" autocomplete="off" spellcheck="false" disabled
+        placeholder="Part of an image name, for example ubuntu or tensorflow">
+      <button class="theme-btn" id="q-clear" type="button" hidden>Clear</button>
+    </div>
+    <div id="search-panel" hidden>
+      <p id="search-count" aria-live="polite" aria-atomic="true"></p>
+      <p id="search-note"></p>
+      <ul id="search-list"></ul>
+    </div>
+  </div>
+  <div id="banners" role="status"></div>
+  <div id="banner-extra" hidden></div>
+  <main id="app" aria-busy="true"></main>
+  <div id="copy-status" class="sr-only" role="status"></div>
+  <footer>
+    <div class="foot-row">
+      <span>Read-only view of the sync. Data refreshes every 30 seconds while this tab is visible.</span>
+      <nav id="help-links" aria-label="Help and links"></nav>
+    </div>
+    <details class="glossary">
+      <summary>What these terms mean</summary>
+      <dl>
+        <dt>Built</dt>
+        <dd>The image was new or had changed in the registry, so a fresh Singularity image was built from it and published to CVMFS.</dd>
+        <dt>Linked</dt>
+        <dd>The content was already in CVMFS, often under another tag, so nothing was rebuilt: only the link for this tag was created or changed, and CVMFS was published.</dd>
+        <dt>Unchanged</dt>
+        <dd>Checked, and CVMFS already has this image under this tag with the right content. Nothing was done. Most checks end this way.</dd>
+        <dt>Tag listing failed</dt>
+        <dd>For a wildcard entry, the sync could not get the list of tags from the registry. Tags it already published stay in CVMFS, and the next run tries again.</dd>
+        <dt>Wildcard entries (:*)</dt>
+        <dd>A list entry ending in :* stands for every tag of that repository (a pattern such as :1.* stands for the tags that match it). When the sync reaches the entry it asks the registry for the tags and checks each one.</dd>
+        <dt>Manifest</dt>
+        <dd>The first phase: fetching the image's manifest from the registry to see whether its content changed.</dd>
+        <dt>Build</dt>
+        <dd>Singularity builds an unpacked copy of the image. This is the slow phase, from minutes to hours for large images.</dd>
+        <dt>Move</dt>
+        <dd>Moving the finished build from the build directory into the CVMFS staging area. Only used when a separate build directory is configured.</dd>
+        <dt>Publish</dt>
+        <dd>Running cvmfs_server publish, which makes the change visible in the CVMFS repository.</dd>
+      </dl>
+    </details>
+    <span id="footer-meta"></span>
+  </footer>
+</div>
+<div id="tip" aria-hidden="true"></div>
+
+<script>
+'use strict';
+
+// The only places this page links to. Every link on the page is built from one of these three
+// constants, or from sync.source in the data (the image list), which is used only when it is https.
+const HOWTO_URL = 'https://portal.osg-htc.org/documentation/htc_workloads/using_software/containers-singularity/';
+const ISSUES_URL = 'https://github.com/opensciencegrid/cvmfs-singularity-sync/issues';
+const REPO_URL = 'https://github.com/opensciencegrid/cvmfs-singularity-sync';
+
+const REFRESH_MS = 30000;
+const FIRST_RETRY_MS = 15000;
+const FETCH_TIMEOUT_MS = 20000;
+const ENTRIES_TTL_MS = 5 * 60 * 1000;
+const SUPPORTED_SCHEMA = 1;
+const STALE_AFTER_S = 300;
+const MAX_MATCHES = 10;
+const HOLD_MAX_MS = 60 * 1000;   // data held back because the reader is busy is shown after this long anyway
+const SVGNS = 'http://www.w3.org/2000/svg';
+const OUTCOME = {
+  built: 'Built', relinked: 'Linked', unchanged: 'Unchanged', failed: 'Failed',
+  expand_failed: 'Tag listing failed', verified: 'Verified', aborted: 'Interrupted',
+};
+const AVAILABLE = ['built', 'relinked', 'unchanged', 'verified'];
+const PHASES = ['manifest', 'build', 'move', 'publish'];
+const PHASE_LABEL = { manifest: 'Manifest', build: 'Build', move: 'Move', publish: 'Publish' };
+const LINKED_NOTE = 'Linked: the content was already in CVMFS, often under another tag, so only the link was created or changed.';
+const BASE_TITLE = 'CVMFS Singularity Sync status';
+const NEW_AFTER_LISTING = 'Worker nodes see a new image some minutes after it is published here.';
+
+// Why an image failed, in plain language, chosen by the class of the error. The first row that
+// matches wins, so the specific ones come first. A cause is its lead text, an optional link
+// ("report a problem") and the text after it.
+const CAUSES = [
+  { id: 'digest', test: /docker-content-digest/i,
+    lead: 'The registry\'s response was missing the image digest. Usually a registry problem; it is retried every run.' },
+  { id: 'build', test: /CalledProcessError|singularity/i,
+    lead: 'Conversion to a Singularity image failed. ', link: 'Report a problem', tail: '.' },
+  { id: 'access', test: /\b40[13]\b|unauthori[sz]ed|forbidden|denied/i,
+    lead: 'The registry refused access: the image may be private. Make it public, or ', link: 'report a problem', tail: '.' },
+  { id: 'notfound', test: /\b404\b|manifest unknown|name unknown|not found/i,
+    lead: 'Image or tag not found: check its line in the image list.' },
+  { id: 'unreachable', test: /ConnectionError|Timeout|timed out|Max retries|\b5\d\d\b|Bad Gateway|Service Unavailable|Gateway Time-?out|connection (reset|refused|aborted)/i,
+    lead: 'Registry unreachable. Usually temporary; it is retried every run.' },
+];
+const CAUSE_OTHER = { id: 'other', lead: 'The sync could not process this image. ', link: 'Report a problem', tail: ' if it persists.' };
+
+function failureCause(error) {
+  const text = String(error || '');
+  return CAUSES.find(c => c.test.test(text)) || CAUSE_OTHER;
+}
+
+const DATA_URL = (() => {
+  const meta = document.querySelector('meta[name="cvmfs-sync-status-url"]');
+  try { return new URL((meta && meta.content) || 'status.json', location.href); }
+  catch (e) { return new URL('status.json', location.href); }
+})();
+const DATA_HOST = DATA_URL.host || DATA_URL.href;
+
+let snap = null;
+let lastFetchOk = null;
+let lastFailure = null;      // {kind, status} of the latest failed fetch
+let shownFailure = null;     // key of the failure currently drawn in the first-load error card
+let inflight = false;
+let lastAttempt = 0;
+let nextAt = null;           // ms timestamp of the next scheduled fetch, or null when paused
+let pollTimer = null;
+let statsWindow = localStorage.getItem('statsWindow') || '24h';
+let openKeys = new Set();    // data-key of the details elements that are open, read before each render
+const openRows = new Set();  // keys of the expandable rows (disclosure buttons) that are open
+let feedGen = null;          // generated_at (seconds) of the newest data received, shown or not
+let paused = false;          // the reader paused updates
+let pending = null;          // newest data received but not shown (paused, or the reader is busy)
+let heldSince = 0;           // when the oldest data that is still held back was received
+let overChart = false;       // the pointer is over a chart
+let query = '';              // what the search box holds, trimmed
+const entriesState = { status: 'idle', data: null, at: 0, failedAt: 0, promise: null };
+const phoneQuery = matchMedia('(max-width: 760px)');
+
+// ---------------------------------------------------------------- helpers
+
+function h(tag, props, ...children) {
+  const el = document.createElement(tag);
+  if (props) {
+    for (const [k, v] of Object.entries(props)) {
+      if (v === null || v === undefined || v === false) continue;
+      if (k === 'class') el.className = v;
+      else if (k === 'text') el.textContent = v;
+      else if (k === 'style') el.style.cssText = v;
+      else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+      else el.setAttribute(k, v);
+    }
+  }
+  for (const c of children.flat()) {
+    if (c === null || c === undefined || c === false) continue;
+    el.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  }
+  markNone(el);
+  return el;
+}
+
+function link(text, href) {
+  return h('a', { href }, text);
+}
+
+const ts = iso => (iso ? Date.parse(iso) / 1000 : null);
+const realNow = () => Date.now() / 1000;
+const nf = new Intl.NumberFormat();
+const NONE = 'n/a';
+const fmtNum = n => (n === null || n === undefined ? NONE : nf.format(n));
+
+// True when the newest data received is older than STALE_AFTER_S: the node or the exporter is
+// probably down. What the page shows is then only as good as that last update.
+function isStale() {
+  return feedGen !== null && realNow() - feedGen > STALE_AFTER_S;
+}
+
+// The page's clock. It is the real clock, except while the data is stale: then it stands still
+// at the time of the last update, so timers and "ago" texts freeze instead of counting up
+// through an outage.
+function now() {
+  if (isStale() && snap) {
+    const g = ts(snap.generated_at);
+    if (g !== null) return Math.min(realNow(), g);
+  }
+  return realNow();
+}
+
+// A cell whose whole text is "n/a" is drawn in the secondary ink so it does not read as a number.
+function markNone(el) {
+  const only = el.childNodes.length === 1 ? el.firstChild : null;
+  el.classList.toggle('na', !!only && only.nodeType === 3 && only.nodeValue === NONE);
+  if (!el.classList.length) el.removeAttribute('class');
+}
+
+// Time format, one rule for the whole page: under 48 hours a relative time ("5m ago",
+// "3h 10m ago"), from 48 hours on a date and time ("Dec 7, 14:05").
+const RELATIVE_LIMIT_S = 48 * 3600;
+
+function fmtDur(sec, short) {
+  if (sec === null || sec === undefined || isNaN(sec)) return NONE;
+  sec = Math.max(0, sec);
+  if (sec < 10 && !short) return (Math.round(sec * 10) / 10) + 's';
+  sec = Math.round(sec);
+  if (sec < 60) return sec + 's';
+  let m = Math.floor(sec / 60), r = sec % 60;
+  if (m < 60) return short ? m + 'm' : m + 'm ' + String(r).padStart(2, '0') + 's';
+  let hr = Math.floor(m / 60); m = m % 60;
+  if (hr < 48) return hr + 'h ' + String(m).padStart(2, '0') + 'm';
+  return Math.floor(hr / 24) + 'd ' + (hr % 24) + 'h';
+}
+
+function fmtStamp(t) {
+  return new Date(t * 1000).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+}
+
+function fmtClock(t) {
+  return new Date(t * 1000).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+}
+
+function fmtDay(iso) {
+  const t = ts(iso);
+  if (t === null) return NONE;
+  const sameYear = new Date(t * 1000).getFullYear() === new Date().getFullYear();
+  return new Date(t * 1000).toLocaleDateString(undefined, sameYear ? { month: 'short', day: 'numeric' } : { year: 'numeric', month: 'short', day: 'numeric' });
+}
+
+function fmtAgo(iso) {
+  const t = ts(iso);
+  if (t === null) return NONE;
+  const d = now() - t;
+  if (d < 45) return 'just now';
+  if (d < RELATIVE_LIMIT_S) return fmtDur(d, true) + ' ago';
+  return fmtStamp(t);
+}
+
+function fmtFailingFor(iso) {
+  // How long something has been failing: hours and minutes under 48 hours, else "since Dec 7".
+  const t = ts(iso);
+  if (t === null) return NONE;
+  const d = now() - t;
+  if (d < RELATIVE_LIMIT_S) return fmtDur(Math.max(60, d), true);
+  return 'since ' + new Date(t * 1000).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+}
+
+function fmtWhen(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  return d.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) + '  (' + iso.replace('T', ' ').replace('Z', ' UTC') + ')';
+}
+
+// A rough duration for estimates: "about 25 min", "about 1h 20m".
+function fmtAbout(sec) {
+  if (sec < 90) return 'about a minute';
+  const min = sec / 60;
+  if (min < 10) return 'about ' + Math.round(min) + ' min';
+  if (min < 60) return 'about ' + Math.round(min / 5) * 5 + ' min';
+  const tenths = Math.round(min / 10) * 10;
+  return 'about ' + Math.floor(tenths / 60) + 'h' + (tenths % 60 ? ' ' + (tenths % 60) + 'm' : '');
+}
+
+function fmtBytes(n) {
+  if (!n) return NONE;
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let i = 0;
+  while (n >= 1000 && i < units.length - 1) { n /= 1000; i++; }
+  return (i === 0 ? n : n.toFixed(n < 10 ? 1 : 0)) + ' ' + units[i];
+}
+
+function shortImage(img) {
+  if (!img) return '';
+  if (img.startsWith('registry.hub.docker.com/')) {
+    img = img.slice('registry.hub.docker.com/'.length);
+    if (img.startsWith('library/')) img = img.slice('library/'.length);
+  }
+  return img;
+}
+
+function cvmfsPath(img) {
+  if (!img || !snap) return '';
+  const parts = img.split('/');
+  return '/cvmfs/' + snap.repository + '/' + parts.slice(1).join('/');
+}
+
+function imageTitle(img) {
+  return img + '\n' + cvmfsPath(img);
+}
+
+// A stable id fragment for an image: "fail-" + slug(image) is the anchor of its failing row.
+function slug(img) {
+  return shortImage(img).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'image';
+}
+
+// Lower-case text that the search box matches a row against: full and short name, and entry.
+function haystack(...names) {
+  return names.filter(Boolean).map(n => n + ' ' + shortImage(n)).join(' ').toLowerCase();
+}
+
+function isPhone() { return phoneQuery.matches; }
+
+// Text that ticks every second. Everything that depends on the current time is built with
+// live(), liveAgo() or liveFn(), so a section can be kept across refreshes without going stale.
+function live(kind, iso, fmt, real) {
+  // kind 'since' (elapsed) or 'until' (countdown). real: ignore the stale-data freeze.
+  const el = h('span', { 'data-live': kind, 'data-t': iso, 'data-fmt': fmt || '', 'data-clock': real ? 'real' : null });
+  updateLive(el);
+  return el;
+}
+
+function liveAgo(iso, real) { return live('since', iso, 'ago', real); }
+
+function liveFn(fn, tag, props) {
+  const el = h(tag || 'span', Object.assign({ 'data-live': 'fn' }, props));
+  el._update = () => fn(el);
+  el._update();
+  return el;
+}
+
+function updateLive(el) {
+  if (el._update) { el._update(); return; }
+  const t = ts(el.dataset.t);
+  if (t === null) { el.textContent = NONE; markNone(el); return; }
+  const fmt = el.dataset.fmt;
+  const clock = el.dataset.clock === 'real' ? realNow() : now();
+  let text;
+  if (el.dataset.live === 'since') {
+    const d = clock - t;
+    text = fmt === 'ago' ? (d < 45 ? 'just now' : d < RELATIVE_LIMIT_S ? fmtDur(d, true) + ' ago' : fmtStamp(t)) : fmtDur(d);
+  } else {
+    const left = t - clock;
+    text = left > 0 ? 'in ' + fmtDur(left) : 'due now';
+  }
+  if (el.textContent !== text) el.textContent = text;
+}
+
+// Added to a caption of a frozen figure while the data is stale: "at last update, 3:08 AM".
+function staleNote() {
+  return liveFn(el => {
+    const t = snap ? ts(snap.generated_at) : null;
+    const text = isStale() && t !== null ? ' · at last update, ' + fmtClock(t) : '';
+    if (el.textContent !== text) el.textContent = text;
+  });
+}
+
+function outcomeCell(outcome) {
+  return h('span', { class: 'outcome' }, h('i', { class: 'mark ' + outcome, 'aria-hidden': 'true' }), OUTCOME[outcome] || outcome);
+}
+
+// Card title (h2, or h3 inside the History tier) with its side note as a sibling.
+function cardHead(level, title, aside) {
+  return h('div', { class: 'card-head' }, h('h' + level, { text: title }),
+    aside !== null && aside !== undefined && aside !== '' ? h('span', { class: 'aside' }, aside) : null);
+}
+
+// A card of the History tier: a plain card with an h3 title, or, on phones, a closed-by-default
+// disclosure whose summary holds the title (its state is kept across refreshes like any details).
+function histCard(key, cls, title, aside, ...body) {
+  if (!isPhone()) return h('section', { class: 'card ' + cls }, cardHead(3, title, aside), ...body);
+  return h('details', { class: 'card hist ' + cls, 'data-key': 'hist-' + key, open: openKeys.has('hist-' + key) ? '' : null },
+    h('summary', { 'data-key': 'histsum-' + key }, h('h3', { text: title }),
+      aside !== null && aside !== undefined && aside !== '' ? h('span', { class: 'aside' }, aside) : null),
+    ...body);
+}
+
+// Failure cause line: the plain-language text, with a "report a problem" link where it has one.
+function causeNode(error) {
+  const c = failureCause(error);
+  return h('div', { class: 'cause', 'data-cause': c.id }, c.lead, c.link ? link(c.link, ISSUES_URL) : null, c.tail || '');
+}
+
+// Copy a path to the clipboard and say so in a polite live region.
+let copyTimer = null;
+function copyText(text, button) {
+  const say = msg => {
+    const box = document.getElementById('copy-status');
+    box.textContent = '';
+    clearTimeout(copyTimer);
+    setTimeout(() => { box.textContent = msg; }, 30);
+    copyTimer = setTimeout(() => { box.textContent = ''; }, 2500);
+  };
+  const done = ok => {
+    say(ok ? 'Copied' : 'Could not copy. Select the path and copy it by hand.');
+    if (button) {
+      const label = button.dataset.label || button.textContent;
+      button.dataset.label = label;
+      button.textContent = ok ? 'Copied' : 'Copy failed';
+      setTimeout(() => { button.textContent = label; }, 1500);
+    }
+  };
+  const fallback = () => {
+    const ta = document.createElement('textarea');
+    ta.value = text; ta.setAttribute('readonly', ''); ta.style.cssText = 'position:fixed;left:-1000px';
+    document.body.append(ta); ta.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+    ta.remove();
+    done(ok);
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(() => done(true), fallback);
+  else fallback();
+}
+
+function copyButton(path, name, key) {
+  return h('button', { class: 'btn-copy', type: 'button', 'aria-label': 'Copy path of ' + name, 'data-key': key ? 'copy-' + key : null, onclick: e => copyText(path, e.currentTarget) }, 'Copy');
+}
+
+// An expandable row: a button that names the row and shows or hides the panel it controls.
+function disclosure(key, panelId, ...content) {
+  const open = openRows.has(key);
+  return h('button', { type: 'button', class: 'disc', 'aria-expanded': String(open), 'aria-controls': panelId,
+    'data-key': 'disc-' + key, onclick: e => toggleDisclosure(e.currentTarget, key) },
+    h('i', { class: 'chev', 'aria-hidden': 'true' }), ...content);
+}
+
+function toggleDisclosure(btn, key) {
+  const open = btn.getAttribute('aria-expanded') !== 'true';
+  btn.setAttribute('aria-expanded', String(open));
+  const panel = document.getElementById(btn.getAttribute('aria-controls'));
+  if (panel) panel.hidden = !open;
+  if (open) openRows.add(key); else openRows.delete(key);
+  // The section was changed by the reader, not by data: its fingerprint must follow.
+  const row = btn.closest('[data-row]');
+  if (row) row._fp = fingerprint(row);
+}
+
+// ---------------------------------------------------------------- tooltip
+
+const tip = document.getElementById('tip');
+let tipClear = null;   // clears the chart that owns the tooltip (its crosshair or highlight)
+let tipAt = null;      // where the tooltip is anchored, in viewport pixels: {x, y}
+
+function showTip(at, title, rows, clear) {
+  const previous = tipClear;
+  tipClear = null;
+  if (previous && previous !== clear) previous();
+  tipClear = clear || null;
+  tipAt = at;
+  tip.replaceChildren(h('div', { class: 't', text: title }),
+    ...rows.map(([k, v, swatch]) => h('div', { class: 'r' },
+      h('span', null, swatch ? h('i', { class: 'mark', style: 'border-radius:3px;background:' + swatch }) : null, k),
+      h('span', { class: 'num', text: v }))));
+  tip.style.display = 'block';
+  positionTip();
+}
+
+function positionTip() {
+  if (!tipAt) return;
+  const r = tip.getBoundingClientRect();
+  let x = tipAt.x + 14, y = tipAt.y - r.height - 10;
+  if (x + r.width > innerWidth - 8) x = Math.max(8, x - r.width - 28);
+  y = Math.max(8, Math.min(y, innerHeight - r.height - 8));
+  tip.style.left = x + 'px'; tip.style.top = y + 'px';
+}
+
+// Hide the tooltip and clear the chart that owned it (Escape, a tap elsewhere, a scroll).
+function hideTip() {
+  tip.style.display = 'none';
+  const clear = tipClear;
+  tipClear = null; tipAt = null;
+  if (clear) clear();
+}
+
+// A chart reports that its own tooltip went away (the pointer left it): only the box is hidden.
+function releaseTip(clear) {
+  if (tipClear !== clear) return;
+  tip.style.display = 'none';
+  tipClear = null; tipAt = null;
+}
+
+function tipVisible() { return tip.style.display === 'block'; }
+
+// Escape closes the tooltip; a tap or click anywhere that is not a chart closes a tooltip that a
+// tap left open. Scrolling closes it too, because it is anchored to the chart on screen.
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && tipVisible()) hideTip(); });
+document.addEventListener('pointerdown', e => {
+  if (tipVisible() && !(e.target.closest && e.target.closest('.chart-box'))) hideTip();
+}, true);
+addEventListener('scroll', () => { if (tipVisible()) hideTip(); }, { passive: true });
+
+// ---------------------------------------------------------------- sections
+
+// What the header pill, the tab title and the tab icon say. The pill is rebuilt on every refresh
+// (the dot pulses a few times); between refreshes only its label can change (the stale age).
+function currentSignal() {
+  if (!snap) {
+    return lastFailure
+      ? { key: 'nodata', cls: '', label: 'No data', prefix: 'No data', color: '--neutral' }
+      : { key: 'loading', cls: '', label: 'Loading', prefix: '', color: '--neutral' };
+  }
+  const sync = snap.sync || {};
+  if (isStale()) {
+    const label = 'No update for ' + fmtDur(realNow() - feedGen, true);
+    return { key: 'stale', cls: 'warning', label, prefix: label, color: '--warning',
+      sr: 'No update for more than ' + Math.round(STALE_AFTER_S / 60) + ' minutes' };
+  }
+  if (sync.state === 'running' || sync.state === 'cleanup') {
+    if (sync.possibly_stuck) return { key: 'stuck', cls: 'warning', label: 'Possibly stuck', prefix: 'Possibly stuck', color: '--warning' };
+    return { key: sync.state, cls: 'good', pulse: true, color: '--good',
+      label: sync.state === 'cleanup' ? 'Running · cleanup' : 'Running', prefix: '' };
+  }
+  if (sync.state === 'idle') {
+    const lr = sync.last_run || {};
+    if (lr.state === 'error') return { key: 'idle-error', cls: 'critical', label: 'Idle · last run errored', prefix: 'Last run errored', color: '--critical' };
+    return { key: 'idle', cls: '', label: 'Idle', prefix: '', color: '--neutral' };
+  }
+  if (sync.state === 'aborted') return { key: 'aborted', cls: 'critical', label: 'Interrupted', prefix: 'Interrupted', color: '--critical' };
+  return { key: 'unknown', cls: '', label: 'Unknown', prefix: '', color: '--neutral' };
+}
+
+function buildPill(sig) {
+  return h('span', { class: 'pill', 'aria-hidden': 'true' },
+    h('i', { class: 'dot ' + sig.cls + (sig.pulse ? ' pulse' : ''), 'aria-hidden': 'true' }),
+    h('span', { class: 'pill-label', text: sig.label }));
+}
+
+function tabTitle(sig) {
+  const cur = snap && snap.current;
+  const image = snap && snap.sync && snap.sync.state === 'running' && cur && cur.image ? shortImage(cur.image) + ' · ' : '';
+  return (sig.prefix ? sig.prefix + ' · ' : '') + image + BASE_TITLE;
+}
+
+function faviconUrl(token) {
+  const color = getComputedStyle(document.documentElement).getPropertyValue(token).trim() || '#858585';
+  const svg = '<svg xmlns="' + SVGNS + '" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6" fill="' + color + '"/></svg>';
+  return 'data:image/svg+xml,' + encodeURIComponent(svg);
+}
+
+// The header pill is a status region, but its visible part is hidden from assistive technology:
+// a hidden mirror carries the words, and it is rewritten only when the state itself changes, so
+// the one-second tick and the changing stale age are never announced.
+let shownSignalKey = null;
+let shownFavicon = null;
+
+function commitSignal(sig, pill) {
+  const box = document.getElementById('state-pill');
+  const old = box.querySelector('.pill');
+  if (pill) old.replaceWith(pill);
+  else {
+    const label = old.querySelector('.pill-label');
+    if (label.textContent !== sig.label) label.textContent = sig.label;
+    const dot = old.querySelector('.dot');
+    const cls = 'dot ' + sig.cls;
+    if (!dot.className.startsWith(cls)) dot.className = cls;
+  }
+  if (sig.key !== shownSignalKey) {
+    box.querySelector('.sr-only').textContent = sig.sr || sig.label;
+    shownSignalKey = sig.key;
+  }
+  const icon = faviconUrl(sig.color);
+  if (icon !== shownFavicon) { document.getElementById('favicon').setAttribute('href', icon); shownFavicon = icon; }
+  const title = tabTitle(sig);
+  if (document.title !== title) document.title = title;
+}
+
+function refreshSignal() { commitSignal(currentSignal(), null); }
+
+function phaseSteps(phase) {
+  const idx = PHASES.indexOf(phase);
+  return h('ol', { class: 'steps', role: 'list', 'aria-label': 'Processing phases' },
+    PHASES.map((p, i) => h('li', { class: 'step' + (i < idx ? ' done' : i === idx ? ' now' : ''), 'aria-current': i === idx ? 'step' : null },
+      h('i', { class: 'dot', 'aria-hidden': 'true' }), PHASE_LABEL[p], i < idx ? h('span', { class: 'sr-only', text: ' done' }) : null)));
+}
+
+// The build so far against the last build: a time axis from 0 to the "possibly stuck" threshold,
+// a tick where the last build ended and a marker for now. Blue below 1.5 times the last build,
+// amber from 1.5 times, critical at the threshold.
+function timeAxis(cur) {
+  const prev = cur.previous_build;
+  if (!prev || !prev.build_s || cur.phase !== 'build' || !cur.phase_started_at) return null;
+  const last = prev.build_s;
+  const limit = cur.stuck_threshold_s || Math.max(7200, 3 * last);
+  const start = ts(cur.phase_started_at);
+  const tickAt = Math.min(100, last / limit * 100);
+  const limitText = limit % 3600 === 0 ? (limit / 3600) + 'h' : fmtDur(limit, true);
+  const nowMark = h('i', { class: 'ta-now' });
+  const dot = h('i', { class: 'dot', 'aria-hidden': 'true' });
+  const sentence = h('span');
+  const state = h('span', { class: 'ta-state' });
+  const root = liveFn(el => {
+    const elapsed = Math.max(0, now() - start);
+    const level = cur.possibly_stuck || elapsed >= limit ? 'critical' : elapsed >= 1.5 * last ? 'warning' : 'ok';
+    nowMark.style.left = Math.min(100, elapsed / limit * 100).toFixed(2) + '%';
+    if (el.dataset.level !== level) el.dataset.level = level;
+    const text = 'running ' + fmtDur(elapsed, true) + '; last time ' + fmtDur(last, true);
+    if (sentence.textContent !== text) { sentence.textContent = text; el.setAttribute('aria-label', text); }
+    const note = level === 'critical' ? 'at the stuck threshold' : level === 'warning' ? 'longer than usual' : '';
+    if (state.textContent !== note) state.textContent = note;
+  }, 'div', { class: 'ta', role: 'img' });
+  root.append(
+    h('div', { class: 'ta-line' }, h('i', { class: 'ta-tick', style: 'left:' + tickAt.toFixed(2) + '%' }), h('i', { class: 'ta-end' }), nowMark),
+    h('div', { class: 'ta-labels', 'aria-hidden': 'true' },
+      h('span', { style: tickAt < 14 ? 'left:0' : 'left:' + tickAt.toFixed(2) + '%;transform:translateX(-50%)', text: 'last build ' + fmtDur(last, true) }),
+      h('span', { class: 'r', text: 'stuck at ' + limitText })),
+    h('div', { class: 'ta-caption', 'aria-hidden': 'true' }, dot, sentence, state,
+      h('span', { class: 'ta-state' }, ' · last build of this ' + prev.basis + ', ', liveAgo(prev.finished_at))));
+  return root;
+}
+
+function countCell(label, value, mark) {
+  return h('div', { class: 'count' },
+    h('div', { class: 'v', text: fmtNum(value) }),
+    h('div', { class: 'l' }, mark ? h('i', { class: 'mark ' + mark, 'aria-hidden': 'true' }) : null, label));
+}
+
+// The failed count: tag-listing failures are counted apart ("7 failed, 1 tag listing failed"), and
+// the number links to the Failing images card.
+function failedCell(failed, expandFailed) {
+  const listing = expandFailed || 0;
+  const own = (failed || 0) - listing;
+  const spoken = own + ' failed' + (listing ? ', ' + listing + ' tag listing failed' : '');
+  return h('div', { class: 'count' },
+    h('div', { class: 'v' }, failed ? h('a', { href: '#failing', 'aria-label': spoken + ', see Failing images' }, fmtNum(own)) : fmtNum(failed)),
+    h('div', { class: 'l' }, h('i', { class: 'mark failed', 'aria-hidden': 'true' }), 'Failed'),
+    listing ? h('div', { class: 'more-l', text: listing + ' tag listing failed' }) : null);
+}
+
+function currentCard(sync, cur) {
+  if (sync.state !== 'running' && sync.state !== 'cleanup') return idleCard(sync);
+  const card = h('section', { class: 'card span-8', 'aria-label': 'Current activity' });
+
+  if (sync.state === 'running' && cur && cur.image) {
+    const metas = [];
+    if (cur.tag_count) metas.push(h('span', null, 'tag ' + (cur.tag_index || '?') + ' of ' + cur.tag_count + ' from ', h('span', { class: 'mono', text: cur.entry })));
+    else if (cur.entry) metas.push(h('span', null, 'list entry ', h('span', { class: 'mono', text: cur.entry })));
+    if (cur.compressed_bytes) metas.push(h('span', { text: fmtBytes(cur.compressed_bytes) + ' compressed' }));
+    if (cur.attempt > 1) metas.push(h('span', { text: 'attempt ' + cur.attempt + ' of ' + cur.max_attempts }));
+
+    // The total is only shown when it adds something: when the image spent more than a minute
+    // before the current phase began.
+    const sincePhase = ts(cur.phase_started_at), sinceStart = ts(cur.started_at);
+    const showTotal = sincePhase !== null && sinceStart !== null && sincePhase - sinceStart > 60;
+    card.append(
+      cardHead(2, 'Current image', 'entry ' + cur.entry_index + ' of ' + sync.progress.entries_total),
+      h('div', { class: 'image-name', title: imageTitle(cur.image), text: shortImage(cur.image) }),
+      h('div', { class: 'meta-line' }, metas),
+      phaseSteps(cur.phase),
+      h('div', { class: 'hero-row' },
+        h('div', null,
+          h('div', { class: 'hero' }, cur.phase_started_at ? live('since', cur.phase_started_at) : live('since', cur.started_at)),
+          h('div', { class: 'hero-caption' }, cur.phase ? 'in the ' + PHASE_LABEL[cur.phase].toLowerCase() + ' phase' : 'on this image', staleNote())),
+        showTotal ? h('div', null,
+          h('div', { class: 'secondary-figure' }, live('since', cur.started_at)),
+          h('div', { class: 'hero-caption', text: 'on this image in total' })) : null),
+      timeAxis(cur));
+  } else if (sync.state === 'running' && cur && cur.entry) {
+    card.append(
+      cardHead(2, 'Current list entry'),
+      h('div', { class: 'image-name', text: cur.entry }),
+      h('div', { class: 'meta-line' }, h('span', { text: 'listing tags' })),
+      h('div', { class: 'hero-row' }, h('div', null, h('div', { class: 'hero' }, live('since', cur.entry_started_at)),
+        h('div', { class: 'hero-caption' }, 'on this entry', staleNote()))));
+  } else if (sync.state === 'running') {
+    card.append(cardHead(2, 'Run in progress'), h('div', { class: 'empty', text: 'Waiting for the first list entry to start.' }));
+  } else {
+    card.append(
+      cardHead(2, 'Cleanup'),
+      h('div', { class: 'image-name', style: 'font-family:var(--sans)', text: 'Removing unlisted and unlinked images' }),
+      h('div', { class: 'meta-line', text: 'All list entries have been processed; the final CVMFS publish follows.' }),
+      h('div', { class: 'hero-row' }, h('div', null, h('div', { class: 'hero' }, live('since', cur && cur.started_at)),
+        h('div', { class: 'hero-caption' }, 'in cleanup', staleNote()))));
+  }
+  return card;
+}
+
+// How a run ended, for the badge in the idle card and the Recent runs table. A handful of images
+// always fail, so "completed with failures" says nothing: only failures that are new are amber.
+function runBadge(r) {
+  if (r.state === 'running') return { cls: 'good', label: 'Running' };
+  if (r.state === 'error') return { cls: 'critical', label: 'Ended with an error' };
+  if (r.state === 'aborted') return { cls: 'critical', label: 'Interrupted' };
+  if (r.state !== 'completed') return { cls: '', label: r.state };
+  const plural = (n, word) => n + ' ' + word + (n === 1 ? '' : 's');
+  if (typeof r.new_failures !== 'number') {
+    // An exporter without the field: keep the old wording.
+    return r.failed ? { cls: 'warning', label: 'Completed with failures' } : { cls: 'good', label: 'Completed' };
+  }
+  if (r.new_failures > 0) return { cls: 'warning', label: 'Completed, +' + plural(r.new_failures, 'new failure') };
+  if (r.failed) return { cls: '', label: 'Completed, ' + plural(r.failed, 'known failure') };
+  return { cls: 'good', label: 'Completed' };
+}
+
+// Idle (or interrupted): the hero is the result of the last run; the timing of the next run
+// is a small secondary line. Numbers appear once: how the run ended is a word here, the counts
+// are the cells below.
+function idleCard(sync) {
+  const lr = sync.last_run || {};
+  const interrupted = sync.state === 'aborted';
+  const run = (snap.runs || []).find(r => r.run_id === lr.run_id) || {};
+  const card = h('section', { class: 'card span-12', 'aria-label': 'Last run' });
+  let outcome;
+  if (interrupted) outcome = 'run #' + lr.run_id;
+  else if (lr.state === 'completed' && typeof run.new_failures === 'number') {
+    outcome = run.new_failures > 0 ? 'completed, +' + run.new_failures + (run.new_failures === 1 ? ' new failure' : ' new failures') : 'completed';
+  } else if (lr.state === 'completed') outcome = run.failed ? 'completed with failures' : 'completed';
+  else outcome = lr.state === 'error' ? 'ended with an error' : (lr.state || '');
+  card.append(cardHead(2, interrupted ? 'Sync interrupted' : 'Last run #' + lr.run_id, outcome));
+  card.append(
+    h('div', { class: 'hero-row', style: 'margin-top:4px' },
+      h('div', null, h('div', { class: 'hero' }, liveAgo(interrupted ? lr.started_at : lr.finished_at)),
+        h('div', { class: 'hero-caption' }, interrupted ? 'started' : 'finished', staleNote())),
+      interrupted ? null : h('div', null, h('div', { class: 'secondary-figure lg', text: fmtDur(lr.duration_s) }),
+        h('div', { class: 'hero-caption', text: 'took' }))),
+    h('div', { class: 'fig-row' },
+      countCell('Images checked', run.checked, null),
+      countCell('Built', run.built, 'built'),
+      countCell('Linked', run.relinked, 'relinked'),
+      failedCell(run.failed, run.expand_failed)));
+  if (!interrupted && sync.next_run_at) {
+    const when = ts(sync.next_run_at);
+    const minutes = Math.round((snap.timer_interval_s || 900) / 60);
+    card.append(h('p', { class: 'next-line' }, 'Next run ',
+      liveFn(el => { const left = when - now(); el.textContent = left > 0 ? 'expected in ' + fmtDur(left) : 'is due now'; }),
+      '. The timer starts a run ' + minutes + ' minutes after the previous run started, or right away if that has passed.'));
+  }
+  return card;
+}
+
+// The estimate of time left, counted down from the moment the data was generated. It is unknown
+// while the current build has taken longer than the last one (nothing says when it ends) and
+// hidden while the data is stale.
+function etaState(sync, cur) {
+  if (isStale()) return { kind: 'hidden' };
+  if (sync.possibly_stuck) return { kind: 'stuck' };
+  if (cur && cur.phase === 'build' && cur.previous_build && cur.previous_build.build_s && cur.phase_started_at &&
+      now() - ts(cur.phase_started_at) > cur.previous_build.build_s) return { kind: 'overrun' };
+  if (sync.eta_s === undefined || sync.eta_s === null) return { kind: 'hidden' };
+  return { kind: 'value', secs: sync.eta_s - (now() - ts(snap.generated_at)) };
+}
+
+function etaBlock(sync, cur) {
+  const figure = h('div', { class: 'secondary-figure' });
+  const caption = h('div', { class: 'hero-caption' });
+  const box = liveFn(el => {
+    const st = etaState(sync, cur);
+    el.hidden = st.kind === 'hidden';
+    if (st.kind === 'hidden') return;
+    const value = st.kind === 'value';
+    const fig = value ? (st.secs < 60 ? 'under 1m' : fmtDur(st.secs, true)) : 'unknown';
+    const cap = value ? 'about this long left, not counting new builds'
+      : st.kind === 'stuck' ? 'time left' : 'time left, until the current build finishes';
+    if (figure.textContent !== fig) figure.textContent = fig;
+    figure.classList.toggle('muted', !value);
+    if (caption.textContent !== cap) caption.textContent = cap;
+  }, 'div');
+  box.append(figure, caption);
+  return box;
+}
+
+function runCard(sync, cur) {
+  const card = h('section', { class: 'card span-4', 'aria-label': 'Current run' });
+  const p = sync.progress;
+  const frac = sync.state === 'cleanup' ? 1 : p.entries_total ? (p.entry - 1) / p.entries_total : 0;
+  const entryText = sync.state === 'cleanup' ? 'All entries processed, cleaning up' : 'Entry ' + fmtNum(p.entry) + ' of ' + fmtNum(p.entries_total);
+  card.append(
+    cardHead(2, 'Run #' + sync.run_id, h('span', null, 'started ', liveAgo(sync.run_started_at))),
+    h('div', { class: 'hero-row', style: 'margin:4px 0 12px' },
+      h('div', null, h('div', { class: 'secondary-figure lg' }, live('since', sync.run_started_at)),
+        h('div', { class: 'hero-caption' }, 'elapsed', staleNote())),
+      etaBlock(sync, cur)),
+    h('div', { class: 'meter', role: 'progressbar', 'aria-label': 'Run progress', 'aria-valuetext': entryText,
+        'aria-valuenow': Math.round(frac * 100), 'aria-valuemin': 0, 'aria-valuemax': 100 },
+      h('div', { style: 'width:' + (frac * 100).toFixed(1) + '%' })),
+    h('div', { class: 'meter-label' },
+      h('span', { text: entryText }),
+      h('span', { text: Math.round(frac * 100) + '%' })),
+    h('div', { class: 'counts' },
+      countCell('Images checked', p.checked, null),
+      countCell('Built', p.built, 'built'),
+      countCell('Linked', p.relinked, 'relinked'),
+      failedCell(p.failed, p.expand_failed)));
+  if (sync.eta_basis_run_id) {
+    card.append(liveFn(el => {
+      el.hidden = etaState(sync, cur).kind !== 'value';
+      el.textContent = 'Time left is estimated from how long the same entries took in run #' + sync.eta_basis_run_id + '.';
+    }, 'div', { class: 'small muted', style: 'margin-top:12px' }));
+  }
+  return card;
+}
+
+// How far into the list a given position is, for "this run reaches it in about 25 min".
+// The pace is the run's average so far, as of the moment the data was generated, and the
+// estimate counts down from there. Null when it cannot be told (not running, stuck, stale).
+function queueInfo(position) {
+  const sync = snap && snap.sync;
+  if (!sync || sync.state !== 'running' || !sync.progress || !position) return null;
+  const entry = sync.progress.entry, total = sync.progress.entries_total;
+  if (position < entry) return { kind: 'passed', total };
+  if (position === entry) return { kind: 'now', total };
+  const done = entry - 1;
+  const gen = ts(snap.generated_at), began = ts(sync.run_started_at);
+  if (sync.possibly_stuck) return { kind: 'stuck', total };
+  if (done < 1 || gen === null || began === null || gen <= began) return { kind: 'queued', total };
+  const secs = (position - entry) * (gen - began) / done;
+  return { kind: 'queued', total, eta: () => Math.max(0, secs - (now() - gen)) };
+}
+
+// "this run reaches it in about 25 min", kept current by the tick.
+function reachText(info) {
+  if (!info || info.kind !== 'queued' || !info.eta || isStale()) return null;
+  return liveFn(el => {
+    const left = info.eta();
+    const text = left < 60 ? 'this run reaches it any moment' : 'this run reaches it in ' + fmtAbout(left);
+    if (el.textContent !== text) el.textContent = text;
+  });
+}
+
+function filterEmpty() {
+  return h('p', { class: 'empty filter-empty', hidden: '', text: 'No row here matches the search.' });
+}
+
+function nextCard() {
+  const items = snap.next || [];
+  const fromLastRun = snap.next_basis === 'last_run';
+  const stuck = !!(snap.sync && snap.sync.possibly_stuck);
+  const card = h('section', { class: 'card span-6', id: 'next', 'data-filter-card': '' },
+    cardHead(2, fromLastRun ? 'First up in the next run' : 'Up next', snap.next_remaining_entries !== undefined
+      ? fmtNum(snap.next_remaining_entries) + (fromLastRun ? ' list entries in all' : ' list entries to go') : null));
+  if (stuck) card.append(h('p', { class: 'stuck-note', text: 'Waiting on the current build' }));
+  if (!items.length) {
+    card.append(h('div', { class: 'empty', text: snap.sync.state === 'running' ? 'Nothing left in this run.' : 'The next run starts from the top of docker_images.txt.' }));
+    return card;
+  }
+  const list = h('ol', { class: 'next' });
+  let group = null;
+  for (const it of items) {
+    const g = it.kind === 'tag' || it.kind === 'more_tags' ? 'tags' : 'entries';
+    if (g !== group) {
+      if (g === 'tags') list.append(h('li', { class: 'group', 'data-filter-head': '' }, 'More tags of ', h('span', { class: 'mono', text: it.entry })));
+      else if (group === 'tags') list.append(h('li', { class: 'group', 'data-filter-head': '', text: 'Then the next list entries' }));
+      group = g;
+    }
+    if (it.kind === 'more_tags') {
+      // Counts as many places in the queue as there are tags in it.
+      list.append(h('li', { class: 'more', 'data-filter-head': '', style: 'counter-increment: n ' + it.count,
+        text: '… and ' + fmtNum(it.count) + ' more ' + (it.count === 1 ? 'tag' : 'tags') }));
+      continue;
+    }
+    const name = it.kind === 'tag' ? shortImage(it.image) : it.entry;
+    let chip = null;
+    if (it.kind === 'wildcard') chip = h('span', { class: 'tag-chip', text: it.last_tag_count !== undefined ? it.last_tag_count + ' tags last run' : 'wildcard' });
+    list.append(h('li', { 'data-search': haystack(it.image, it.entry) },
+      h('span', { class: 'name', title: it.image ? imageTitle(it.image) : it.entry, text: name }), chip));
+  }
+  card.append(list, filterEmpty());
+  return card;
+}
+
+// New list entries: pending ones first with their place in the queue, then those already published.
+function addedCard() {
+  const rows = (snap.stats.new_entries || []).slice();
+  const card = h('section', { class: 'card span-6', id: 'recently-added', 'data-filter-card': '' },
+    cardHead(2, 'Recently added to the list', 'time until available'));
+  if (!rows.length) {
+    card.append(h('div', { class: 'empty', text: 'No entries added since tracking began.' }));
+    card.append(h('div', { class: 'small muted', style: 'margin-top:8px', text: NEW_AFTER_LISTING }));
+    return card;
+  }
+  const pendingFirst = rows.filter(r => r.time_to_publish_s === null || r.time_to_publish_s === undefined)
+    .concat(rows.filter(r => r.time_to_publish_s !== null && r.time_to_publish_s !== undefined));
+  const sync = snap.sync;
+  const total = sync.progress ? sync.progress.entries_total : snap.next_remaining_entries;
+  const list = h('ul', { class: 'added' }, pendingFirst.slice(0, 6).map(r => {
+    const pendingNow = r.time_to_publish_s === null || r.time_to_publish_s === undefined;
+    const sub = h('div', { class: 'sub' });
+    if (pendingNow) {
+      const info = queueInfo(r.position);
+      sub.append(h('strong', { text: 'Waiting' }), ' · added ', liveAgo(r.first_seen_at));
+      if (r.position) sub.append(' · list position ' + r.position + (total ? ' of ' + total : ''));
+      if (info && info.kind === 'now') sub.append(' · being processed now');
+      else if (info && info.kind === 'passed') sub.append(' · checked in this run, not published yet');
+      else if (info && info.kind === 'stuck') sub.append(' · waiting on the current build');
+      else if (info && info.kind === 'queued') { const t = reachText(info); if (t) sub.append(' · ', t); }
+      else if (sync.state !== 'running') sub.append(' · the next run checks it');
+    } else {
+      sub.append('Added ', liveAgo(r.first_seen_at), ' · available after ' + fmtDur(r.time_to_publish_s));
+    }
+    return h('li', { 'data-search': haystack(r.entry) }, h('div', { class: 'name', title: r.entry, text: r.entry }), sub);
+  }));
+  card.append(list, filterEmpty(),
+    h('div', { class: 'small muted', style: 'margin-top:8px', text: NEW_AFTER_LISTING + ' Measured from the first run that saw the entry.' }));
+  return card;
+}
+
+function pathRow(image, name, key) {
+  const path = cvmfsPath(image);
+  return h('div', { class: 'pathrow' }, h('span', { class: 'path', text: path }), copyButton(path, name, key));
+}
+
+function changesCard() {
+  const rows = (snap.recent_changes || []).slice(0, 12);
+  const card = h('section', { class: 'card span-12', id: 'published', 'data-filter-card': '' },
+    cardHead(2, 'Recently published', 'images built or linked into CVMFS'));
+  if (!rows.length) { card.append(h('div', { class: 'empty', text: 'No images have been published yet.' })); return card; }
+  const seen = new Map();
+  const body = [];
+  rows.forEach(r => {
+    const base = 'pub-' + slug(r.image) + '-' + (r.finished_at || '').replace(/\D/g, '');
+    const n = (seen.get(base) || 0) + 1;
+    seen.set(base, n);
+    const key = n > 1 ? base + '-' + n : base;
+    const panel = 'd-' + key;
+    const open = openRows.has(key);
+    body.push(h('tr', { class: 'has-detail', 'data-search': haystack(r.image) },
+      h('td', { class: 'nowrap muted opt', title: fmtWhen(r.finished_at) }, liveAgo(r.finished_at)),
+      h('td', { class: 'opt' }, outcomeCell(r.outcome)),
+      h('td', { class: 'img' },
+        h('div', { class: 'name', title: imageTitle(r.image) }, disclosure(key, panel, h('span', { class: 'name', text: shortImage(r.image) }))),
+        h('div', { class: 'sub narrow-only' }, h('i', { class: 'mark ' + r.outcome, 'aria-hidden': 'true' }),
+          (OUTCOME[r.outcome] || r.outcome) + ' ', liveAgo(r.finished_at))),
+      h('td', { class: 'r num nowrap', text: fmtDur(r.duration_s) }),
+      h('td', { class: 'r num nowrap opt', text: r.build_s !== undefined ? fmtDur(r.build_s) : NONE }),
+      h('td', { class: 'r num nowrap opt', text: r.publish_s !== undefined ? fmtDur(r.publish_s) : NONE }),
+      h('td', { class: 'r num nowrap opt', text: fmtBytes(r.compressed_bytes) })));
+    body.push(h('tr', { class: 'detail-row', 'data-detail': '' },
+      h('td', { colspan: '7' }, h('div', { class: 'detail', id: panel, hidden: open ? null : '' },
+        h('dl', null,
+          h('dt', { text: 'CVMFS path' }), h('dd', null, pathRow(r.image, shortImage(r.image), key)),
+          h('dt', { text: 'Finished' }), h('dd', { text: fmtWhen(r.finished_at) }),
+          h('dt', { text: 'Result' }), h('dd', { text: (OUTCOME[r.outcome] || r.outcome) + ', took ' + fmtDur(r.duration_s) }),
+          r.build_s !== undefined ? [h('dt', { text: 'Build' }), h('dd', { text: fmtDur(r.build_s) })] : null,
+          r.publish_s !== undefined ? [h('dt', { text: 'Publish' }), h('dd', { text: fmtDur(r.publish_s) })] : null,
+          r.compressed_bytes ? [h('dt', { text: 'Size' }), h('dd', { text: fmtBytes(r.compressed_bytes) + ' compressed' })] : null)))));
+  });
+  card.append(h('div', { class: 'table-scroll', 'data-label': 'Recently published images', 'data-key': 'scroll-changes' }, h('table', null,
+    h('thead', null, h('tr', null,
+      h('th', { class: 'opt', text: 'Finished' }), h('th', { class: 'opt', text: 'Result' }), h('th', { text: 'Image' }),
+      h('th', { class: 'r', text: 'Total' }), h('th', { class: 'r opt', text: 'Build' }), h('th', { class: 'r opt', text: 'Publish' }),
+      h('th', { class: 'r opt', text: 'Size' }))),
+    h('tbody', null, body))), filterEmpty());
+  return card;
+}
+
+// A failing image has not been seen failing before the latest run when this was its first failure
+// and it began after that run started.
+function isNewFailure(f) {
+  const began = ts(snap.sync.run_started_at);
+  return f.consecutive_failures === 1 && began !== null && (ts(f.failing_since) || 0) >= began - 1;
+}
+
+// The failing images in the three groups the card shows them in, most urgent first.
+function failingGroups(rows) {
+  const byNewest = (a, b) => (ts(b.failing_since) || 0) - (ts(a.failing_since) || 0);
+  const fresh = rows.filter(isNewFailure).sort(byNewest);
+  const rest = rows.filter(f => !isNewFailure(f));
+  return { fresh, ongoing: rest.filter(f => f.last_success_at).sort(byNewest), never: rest.filter(f => !f.last_success_at).sort(byNewest) };
+}
+
+// The id of each failing row: "fail-" + slug, with "-2", "-3" for images whose slugs collide.
+// The rows, the banner and the search results all link to these, so they all come from here.
+function failingIds(rows) {
+  const g = failingGroups(rows), slugs = new Map(), ids = new Map();
+  [...g.fresh, ...g.ongoing, ...g.never].forEach(f => {
+    const base = slug(f.image);
+    const n = (slugs.get(base) || 0) + 1;
+    slugs.set(base, n);
+    ids.set(f.image, 'fail-' + (n > 1 ? base + '-' + n : base));
+  });
+  return ids;
+}
+
+function failingRow(f, fresh, ids) {
+  const id = ids.get(f.image);
+  const known = !!f.last_success_at;
+  const listing = f.outcome === 'expand_failed';
+  const panel = 'd-' + id;
+  const open = openRows.has(id);
+  const runs = f.consecutive_failures;
+  const meta = h('span', { class: 'meta' },
+    known
+      ? liveFn(el => { const t = fmtFailingFor(f.failing_since); el.textContent = t.startsWith('since') ? 'Failing ' + t : 'Failing for ' + t; })
+      : 'No success on record',
+    ' · ' + fmtNum(runs) + (runs === 1 ? ' run' : ' runs'));
+  return h('li', { class: 'frow' + (fresh ? ' new' : ''), id, 'data-search': haystack(f.image) },
+    h('div', { class: 'frow-main' },
+      h('div', { title: imageTitle(f.image) },
+        disclosure(id, panel, h('i', { class: 'mark ' + f.outcome, 'aria-hidden': 'true' }),
+          h('span', { class: 'name', text: shortImage(f.image) }),
+          listing ? h('span', { class: 'sr-only', text: ' (tag listing)' }) : null)),
+      meta),
+    causeNode(f.last_error),
+    h('div', { class: 'detail', id: panel, hidden: open ? null : '' },
+      h('dl', null,
+        h('dt', { text: listing ? 'Tag listing error' : 'Error' }), h('dd', { class: 'raw', text: f.last_error || 'no error message' }),
+        listing ? null : [h('dt', { text: 'CVMFS path' }), h('dd', null, pathRow(f.image, shortImage(f.image), id))],
+        h('dt', { text: 'First failed' }), h('dd', { text: fmtWhen(f.failing_since) }),
+        h('dt', { text: 'Last failed' }), h('dd', { text: fmtWhen(f.last_failed_at) }),
+        h('dt', { text: 'Last success' }), h('dd', { text: known ? fmtWhen(f.last_success_at) : 'none on record' }))));
+}
+
+function failingCard() {
+  const rows = snap.failing || [];
+  const total = typeof snap.failing_total === 'number' ? snap.failing_total : rows.length;
+  const aside = !rows.length ? '' : total > rows.length ? 'showing ' + rows.length + ' of ' + total : total + ' failing in the latest run';
+  const card = h('section', { class: 'card span-12', id: 'failing', 'data-filter-card': '' }, cardHead(2, 'Failing images', aside));
+  if (!rows.length) { card.append(h('div', { class: 'empty', text: 'Every image succeeded in the latest run.' })); return card; }
+  // Three groups, most urgent first: images that started failing in the latest run, images that
+  // have been failing for a while, and those that never succeeded (collapsed: they are known).
+  const { fresh, ongoing, never } = failingGroups(rows);
+  const ids = failingIds(rows);
+  const list = (items, isFresh) => h('ul', { class: 'frows' }, items.map(f => failingRow(f, isFresh, ids)));
+  if (fresh.length) {
+    card.append(h('div', { 'data-filter-scope': '' },
+      h('h3', { class: 'group-head crit' }, h('i', { class: 'mark failed', 'aria-hidden': 'true' }), 'New since the last run (' + fresh.length + ')'),
+      list(fresh, true)));
+  }
+  if (ongoing.length) {
+    card.append(h('div', { 'data-filter-scope': '' },
+      fresh.length || never.length ? h('h3', { class: 'group-head', text: 'Still failing (' + ongoing.length + ')' }) : null,
+      list(ongoing, false)));
+  }
+  if (never.length) {
+    card.append(h('details', { class: 'never', 'data-key': 'never-group', 'data-filter-scope': '', open: openKeys.has('never-group') ? '' : null },
+      h('summary', { 'data-key': 'never-summary', text: 'Never succeeded (' + never.length + ')' }),
+      list(never, false)));
+  }
+  card.append(filterEmpty());
+  card.append(h('div', { class: 'small muted', style: 'margin-top:8px', text: 'Runs counts consecutive failed runs since the last success.' }));
+  return card;
+}
+
+function legendMarks() {
+  const item = (cls, text) => h('span', null, h('i', { class: 'mark ' + cls, 'aria-hidden': 'true' }), text);
+  return h('p', { class: 'legend marks' },
+    item('built', 'Built'), item('relinked', 'Linked'), item('unchanged', 'Unchanged'), item('failed', 'Failed or tag listing failed'));
+}
+
+// All recent checks: most change nothing, so the card is one line and the list is a disclosure.
+function recentCard() {
+  const rows = snap.recent || [];
+  const sync = snap.sync;
+  const running = sync.state === 'running' || sync.state === 'cleanup';
+  const run = running ? sync.progress : (snap.runs || []).find(r => r.run_id === (sync.last_run || {}).run_id);
+  const body = [];
+  if (!rows.length) { body.push(h('div', { class: 'empty', text: 'No images checked yet.' })); }
+  else {
+    const unchanged = run && typeof run.unchanged === 'number' ? run.unchanged : null;
+    const lastUnchanged = rows.find(r => r.outcome === 'unchanged');
+    if (unchanged !== null) {
+      body.push(h('p', { class: 'recent-summary', 'data-filter-head': '' },
+        fmtNum(unchanged) + ' unchanged ' + (unchanged === 1 ? 'check' : 'checks') + (running ? ' this run' : ' in the last run') +
+        (lastUnchanged && ts(lastUnchanged.finished_at) !== null ? ', the last at ' + fmtClock(ts(lastUnchanged.finished_at)) : '')));
+    }
+    body.push(legendMarks());
+    body.push(h('details', { class: 'table-view', 'data-key': 'recent-list', open: openKeys.has('recent-list') ? '' : null, 'data-filter-scope': '' },
+      h('summary', { 'data-key': 'summary-recent-list', text: 'Show the recent checks' }),
+      h('table', null,
+        h('thead', { class: 'vh' }, h('tr', null,
+          h('th', { text: 'Checked' }), h('th', { text: 'Result' }), h('th', { text: 'Image' }), h('th', { class: 'r', text: 'Duration' }))),
+        h('tbody', null, rows.map(r => h('tr', { 'data-search': haystack(r.image) },
+          h('td', { class: 'nowrap muted', title: fmtWhen(r.finished_at) }, liveAgo(r.finished_at)),
+          h('td', { class: 'nowrap' }, r.outcome === 'unchanged'
+            ? h('i', { class: 'mark unchanged', role: 'img', title: OUTCOME.unchanged, 'aria-label': OUTCOME.unchanged })
+            : h('span', { class: 'outcome' }, h('i', { class: 'mark ' + r.outcome, 'aria-hidden': 'true' }),
+              h('span', { class: 'outcome-text', text: OUTCOME[r.outcome] || r.outcome }))),
+          h('td', { class: 'img' }, h('div', { class: 'name', title: imageTitle(r.image) + (r.error ? '\n' + r.error : ''), text: shortImage(r.image) })),
+          h('td', { class: 'r num nowrap', text: fmtDur(r.duration_s) })))))));
+    body.push(filterEmpty());
+  }
+  const card = histCard('recent', 'span-12', 'All recent checks', 'most change nothing', ...body);
+  card.setAttribute('data-filter-card', '');
+  return card;
+}
+
+// ---------------------------------------------------------------- stats
+
+function tiles() {
+  const w = (snap.stats.windows || {})[statsWindow];
+  const wrap = h('div', { class: 'tiles' });
+  if (!w) return wrap;
+  const failingNow = typeof snap.failing_total === 'number' ? snap.failing_total : (snap.failing || []).length;
+  const tile = (label, value, sub, cls) => h('div', { class: 'card tile' + (cls ? ' ' + cls : '') },
+    h('div', { class: 'l', text: label }), h('div', { class: 'v', text: value }), h('div', { class: 's' }, sub || ''));
+  wrap.append(
+    tile('Runs completed', fmtNum(w.runs), w.runs_interrupted ? w.runs_interrupted + ' interrupted' : 'none interrupted'),
+    tile('Median run time', fmtDur(w.run_duration_s.p50), 'longest ' + fmtDur(w.run_duration_s.max)),
+    tile('Images built', fmtNum(w.built), fmtNum(w.relinked) + ' linked · ' + fmtBytes(w.built_bytes) + ' pulled'),
+    tile('Median build time', fmtDur(w.build_s.p50), '90th percentile ' + fmtDur(w.build_s.p90)),
+    tile('CVMFS publish step', fmtDur(w.publish_s.p50), '90th percentile ' + fmtDur(w.publish_s.p90)),
+    // Not a windowed figure: what is failing at this moment.
+    tile('Images failing now', fmtNum(failingNow), link('See Failing images', '#failing'), 'now'));
+  return wrap;
+}
+
+function tilesHead() {
+  return h('div', { class: 'tiles-head' },
+    h('span', { id: 'tiles-label', text: 'Tiles show:' }),
+    h('div', { class: 'seg', role: 'group', 'aria-labelledby': 'tiles-label' },
+      ['24h', '7d', '30d'].map(wn => h('button', {
+        type: 'button', 'aria-pressed': String(wn === statsWindow), 'data-key': 'seg-' + wn,
+        text: wn === '24h' ? 'Last 24 hours' : wn === '7d' ? '7 days' : '30 days',
+        onclick: () => { statsWindow = wn; localStorage.setItem('statsWindow', wn); render(); },
+      }))),
+    h('span', { class: 'small', text: 'except Images failing now' }));
+}
+
+function niceScale(max, steps) {
+  // Gridline step from `steps` (ascending) so that at most four steps cover max.
+  const step = steps.find(c => c * 4 >= max) || steps[steps.length - 1];
+  const n = Math.max(2, Math.ceil(max / step));
+  return { step, n, top: step * n };
+}
+
+const COUNT_STEPS = [1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 2500, 5000, 10000];
+const MINUTE_STEPS = [1, 2, 5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240, 360, 480, 720];
+
+function fmtAxisMinutes(min) {
+  if (min === 0) return '0';
+  if (min < 60) return min + 'm';
+  return Math.floor(min / 60) + 'h' + (min % 60 ? ' ' + (min % 60) + 'm' : '');
+}
+
+function dayLabel(date) {
+  return new Date(date + 'T12:00:00Z').toLocaleDateString(undefined, { month: 'short', day: 'numeric', timeZone: 'UTC' });
+}
+
+// ---------------------------------------------------------------- charts
+
+// The two charts are drawn by Chart.js, which the script tag at the end of the page loads from a
+// CDN (pinned version, Subresource Integrity). The page never waits for it: cards and tables are
+// drawn at once, and each chart slot draws when the library is there. When the library cannot be
+// loaded the slots say so and their tables open.
+const CHART_WAIT_MS = 10000;
+const CHART_FALLBACK_NOTE = 'Charts could not be loaded; the table below has the same numbers.';
+let chartsState = typeof Chart === 'function' ? 'ready' : 'loading';   // loading | ready | failed
+const charts = new Map();           // chart key -> {chart, box, canvas, model, theme, active, clear}
+const tableDefaulted = new Set();   // table views that were opened because the charts failed
+
+// Colours and the font come from the page's custom properties, read each time a chart is drawn
+// or the theme changes.
+function chartTheme() {
+  const cs = getComputedStyle(document.documentElement);
+  const v = name => cs.getPropertyValue(name).trim();
+  return {
+    s1: v('--series-1'), s2: v('--series-2'), grid: v('--grid'), baseline: v('--baseline'),
+    ink: v('--ink'), ink2: v('--ink-2'), surface: v('--surface'), wash: v('--wash'),
+    family: v('--sans'), size: parseFloat(v('--fs-1')),
+  };
+}
+
+// The same colour at a lower opacity (today's partial bar); the tokens are six digit hex.
+function withAlpha(color, alpha) {
+  const m = /^#([0-9a-f]{6})$/i.exec(color);
+  if (!m) return color;
+  const n = parseInt(m[1], 16);
+  return 'rgba(' + (n >> 16) + ',' + ((n >> 8) & 255) + ',' + (n & 255) + ',' + alpha + ')';
+}
+
+// Everything a chart needs from the data, computed when the section is built (so bad data fails
+// the render before anything is committed) and used for drawing, tooltips and the aria-label.
+function chartModel(key, days, today) {
+  const m = { key, days, today, labels: days.map(d => dayLabel(d.date)) };
+  if (key === 'published') {
+    const sc = niceScale(Math.max(1, ...days.map(d => d.built + d.relinked)), COUNT_STEPS);
+    m.step = sc.step; m.top = sc.top;
+    m.series = [days.map(d => d.built), days.map(d => d.relinked)];
+    const built = days.reduce((a, d) => a + d.built, 0), linked = days.reduce((a, d) => a + d.relinked, 0);
+    let best = null;
+    days.forEach(d => { if (d.built + d.relinked > 0 && (!best || d.built + d.relinked > best.built + best.relinked)) best = d; });
+    m.label = 'Images published per day, last 30 days: ' + (best
+      ? fmtNum(built) + ' built and ' + fmtNum(linked) + ' linked in total, most on ' + dayLabel(best.date)
+        + ' (' + fmtNum(best.built + best.relinked) + ')'
+      : 'none published');
+  } else {
+    const vals = days.map(d => d.run_p50_s);
+    const known = vals.filter(v => v !== null);
+    const sc = niceScale(Math.max(1, ...known) / 60, MINUTE_STEPS);
+    m.step = sc.step * 60; m.top = sc.top * 60;
+    m.last = -1;
+    vals.forEach((v, i) => { if (v !== null) m.last = i; });
+    // The second series is invisible: it has a point on every day, so hovering a day without a
+    // run still finds that day (a null point is skipped by the hover search).
+    m.series = [vals, days.map(() => 0)];
+    m.label = 'Median run time per day, last 30 days: ' + (known.length
+      ? 'latest ' + fmtDur(vals[m.last], true) + ', range ' + fmtDur(Math.min(...known), true) + ' to ' + fmtDur(Math.max(...known), true)
+      : 'no completed runs');
+  }
+  return m;
+}
+
+function chartFont(theme) { return { family: theme.family, size: theme.size }; }
+
+function chartXAxis(entry, bars) {
+  return {
+    stacked: bars,
+    grid: { display: false, drawTicks: false },
+    border: { display: false },
+    ticks: {
+      color: () => entry.theme.ink2, font: chartFont(entry.theme), padding: 8, autoSkip: false, maxRotation: 0,
+      // A label on every 7th day, counted back from today (every 14th when the chart is narrow).
+      callback(value, index) {
+        const n = entry.model.days.length;
+        const every = (this.width / Math.max(1, bars ? n : n - 1)) * 7 >= 56 ? 7 : 14;
+        return index % every === (n - 1) % every ? this.getLabelForValue(value) : '';
+      },
+    },
+  };
+}
+
+function chartYAxis(entry, bars, format) {
+  return {
+    stacked: bars, min: 0, max: entry.model.top,
+    border: { display: false },
+    grid: {
+      drawTicks: false,
+      color: ctx => (ctx.tick && ctx.tick.value === 0 ? entry.theme.baseline : entry.theme.grid),
+    },
+    ticks: {
+      color: () => entry.theme.ink2, font: chartFont(entry.theme), padding: 6,
+      stepSize: entry.model.step, callback: value => format(value),
+    },
+  };
+}
+
+// Pointer events (they carry the kind of pointer): a mouse shows the tooltip while hovering, a
+// finger or pen shows it with a tap and keeps it until a tap elsewhere or Escape. The mouse events
+// a browser makes up after a tap (a mouseout among them) are not listened to.
+const CHART_EVENTS = ['pointermove', 'pointerleave', 'pointerdown'];
+const touchTapsOnly = {
+  id: 'touchTapsOnly',
+  beforeEvent(chart, args) {
+    const e = args.event.native;
+    if (e && e.pointerType && e.pointerType !== 'mouse' && e.type !== 'pointerdown') return false;
+  },
+};
+
+function chartOptions(entry, bars, padding, format) {
+  return {
+    responsive: true, maintainAspectRatio: false, animation: false, events: CHART_EVENTS,
+    interaction: { mode: 'index', intersect: false },
+    layout: { padding },
+    scales: { x: chartXAxis(entry, bars), y: chartYAxis(entry, bars, format) },
+    plugins: { legend: { display: false },
+      tooltip: { enabled: false, events: CHART_EVENTS, external: context => chartTooltip(entry, context) } },
+  };
+}
+
+// Published per day: Built under Linked. Only the top segment of a stack has rounded corners, a
+// 2px band of the surface colour separates the two segments, and today's bar is drawn lighter
+// (its dashed outline is drawn by the plugin below).
+function publishedConfig(entry) {
+  const day = ctx => entry.model.days[ctx.dataIndex];
+  const fill = ctx => {
+    const d = day(ctx), color = ctx.datasetIndex === 0 ? entry.theme.s1 : entry.theme.s2;
+    return d && d.date === entry.model.today ? withAlpha(color, 0.3) : color;
+  };
+  const radius = ctx => {
+    const d = day(ctx);
+    const top = d && (ctx.datasetIndex === 1 ? d.relinked > 0 : d.built > 0 && d.relinked === 0);
+    return top ? { topLeft: 4, topRight: 4, bottomLeft: 0, bottomRight: 0 } : 0;
+  };
+  const width = ctx => {
+    const d = day(ctx);
+    return d && ctx.datasetIndex === 1 && d.built > 0 && d.relinked > 0 ? { bottom: 2 } : 0;
+  };
+  const border = () => entry.theme.surface;
+  const style = {
+    stack: 'published', borderSkipped: false, maxBarThickness: 24, categoryPercentage: 0.9, barPercentage: 0.85,
+    backgroundColor: fill, hoverBackgroundColor: fill, borderColor: border, hoverBorderColor: border,
+    borderWidth: width, hoverBorderWidth: width, borderRadius: radius, hoverBorderRadius: radius,
+  };
+  return {
+    type: 'bar',
+    data: { labels: entry.model.labels, datasets: [
+      Object.assign({ label: 'Built', data: entry.model.series[0] }, style),
+      Object.assign({ label: 'Linked', data: entry.model.series[1] }, style)] },
+    options: chartOptions(entry, true, { top: 4 }, fmtNum),
+    plugins: [touchTapsOnly, {
+      id: 'publishedMarks',
+      // The column under the tooltip is washed.
+      beforeDatasetsDraw(chart) {
+        if (entry.active === null) return;
+        const a = chart.chartArea, band = a.width / entry.model.days.length;
+        const x = chart.scales.x.getPixelForValue(entry.active);
+        chart.ctx.save();
+        chart.ctx.fillStyle = entry.theme.wash;
+        chart.ctx.fillRect(x - band / 2, a.top, band, a.height);
+        chart.ctx.restore();
+      },
+      // Today is not over: its segments get a dashed outline.
+      afterDatasetsDraw(chart) {
+        const m = entry.model, i = m.days.findIndex(d => d.date === m.today);
+        if (i < 0) return;
+        const d = m.days[i], ctx = chart.ctx;
+        ctx.save();
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([3, 2]);
+        [0, 1].forEach(k => {
+          if (!m.series[k][i]) return;
+          const p = chart.getDatasetMeta(k).data[i].getProps(['x', 'y', 'base', 'width'], true);
+          const x0 = p.x - p.width / 2, x1 = p.x + p.width / 2;
+          const bottom = k === 1 && d.built > 0 ? p.base - 2 : p.base;
+          const rounded = k === 1 || d.relinked === 0;
+          if (bottom <= p.y) return;   // too short to outline (a segment under 2px next to its gap)
+          const r = Math.min(4, p.width / 2, bottom - p.y);
+          ctx.strokeStyle = k === 0 ? entry.theme.s1 : entry.theme.s2;
+          ctx.beginPath();
+          ctx.moveTo(x0, bottom);
+          if (rounded) {
+            ctx.lineTo(x0, p.y + r); ctx.arcTo(x0, p.y, x0 + r, p.y, r);
+            ctx.lineTo(x1 - r, p.y); ctx.arcTo(x1, p.y, x1, p.y + r, r);
+          } else { ctx.lineTo(x0, p.y); ctx.lineTo(x1, p.y); }
+          ctx.lineTo(x1, bottom);
+          ctx.closePath();
+          ctx.stroke();
+        });
+        ctx.restore();
+      },
+    }],
+  };
+}
+
+// Median run time per day: one line with gaps, a dot and the value at its last point, and a
+// crosshair under the tooltip.
+function runtimeConfig(entry) {
+  const color = () => entry.theme.s1, rim = () => entry.theme.surface;
+  const dot = ctx => (ctx.dataIndex === entry.model.last ? 4 : 0);
+  return {
+    type: 'line',
+    data: { labels: entry.model.labels, datasets: [
+      { label: 'Median run', data: entry.model.series[0], spanGaps: false, tension: 0, borderWidth: 2,
+        borderJoinStyle: 'round', borderCapStyle: 'round', borderColor: color, backgroundColor: color,
+        pointRadius: dot, pointHoverRadius: 4, pointBackgroundColor: color, pointHoverBackgroundColor: color,
+        pointBorderColor: rim, pointHoverBorderColor: rim, pointBorderWidth: 2, pointHoverBorderWidth: 2 },
+      { label: 'Days', data: entry.model.series[1], showLine: false, borderWidth: 0, pointRadius: 0, pointHoverRadius: 0,
+        pointHitRadius: 0 }] },
+    options: chartOptions(entry, false, { top: 4, right: 48 }, value => fmtAxisMinutes(value / 60)),
+    plugins: [touchTapsOnly, {
+      id: 'runtimeMarks',
+      beforeDatasetsDraw(chart) {
+        if (entry.active === null) return;
+        const a = chart.chartArea, x = chart.scales.x.getPixelForValue(entry.active), ctx = chart.ctx;
+        ctx.save();
+        ctx.strokeStyle = entry.theme.baseline;
+        ctx.lineWidth = 1;
+        ctx.beginPath(); ctx.moveTo(x, a.top); ctx.lineTo(x, a.bottom); ctx.stroke();
+        ctx.restore();
+      },
+      afterDatasetsDraw(chart) {
+        const m = entry.model;
+        if (m.last < 0) return;
+        const p = chart.getDatasetMeta(0).data[m.last].getProps(['x', 'y'], true), ctx = chart.ctx;
+        ctx.save();
+        ctx.font = '600 ' + entry.theme.size + 'px ' + entry.theme.family;
+        ctx.fillStyle = entry.theme.ink;
+        ctx.fillText(fmtDur(m.series[0][m.last], true), p.x + 8, p.y + 4);
+        ctx.restore();
+      },
+    }],
+  };
+}
+
+// The tooltip is the page's own #tip, fed by Chart.js's hover search (index mode: the whole day
+// under the pointer, no need to hit a bar or a point). Anchored to the top of the day's mark.
+function chartTooltip(entry, context) {
+  const points = context.tooltip.opacity === 0 ? [] : context.tooltip.dataPoints || [];
+  if (!points.length || !entry.model.days[points[0].dataIndex]) {
+    entry.active = null;
+    releaseTip(entry.clear);
+    return;
+  }
+  presentTip(entry, points[0].dataIndex);
+}
+
+function presentTip(entry, i) {
+  const m = entry.model, d = m.days[i], chart = entry.chart;
+  entry.active = i;
+  entry.activeDate = d.date;
+  const rect = chart.canvas.getBoundingClientRect(), a = chart.chartArea;
+  const x = rect.left + chart.scales.x.getPixelForValue(i);
+  let y, rows;
+  if (m.key === 'published') {
+    y = rect.top + chart.scales.y.getPixelForValue(d.built + d.relinked);
+    rows = [['Built', fmtNum(d.built), 'var(--series-1)'], ['Linked', fmtNum(d.relinked), 'var(--series-2)'],
+      ['Total', fmtNum(d.built + d.relinked)]];
+  } else {
+    y = rect.top + (d.run_p50_s === null ? (a.top + a.bottom) / 2 : chart.scales.y.getPixelForValue(d.run_p50_s));
+    rows = [['Median run', fmtDur(d.run_p50_s)], ['Runs completed', fmtNum(d.runs)]];
+  }
+  showTip({ x, y }, dayLabel(d.date) + (d.date === m.today ? ' (today so far)' : ''), rows, entry.clear);
+  return rows;
+}
+
+// Keyboard: the canvas is one Tab stop. Left and Right move between days, Home and End go to the
+// first and last, Escape and leaving the canvas close the tooltip. The day is highlighted by
+// Chart.js (setActiveElements) and shown by the same presenter as the mouse and a tap; what the
+// tooltip says is also put in a live region, because #tip is hidden from assistive technology.
+function focusDay(entry, i, announce) {
+  const m = entry.model, chart = entry.chart;
+  if (!m.days.length) return;
+  i = Math.max(0, Math.min(m.days.length - 1, i));
+  entry.kbd = true;
+  const spots = chart.data.datasets.map((set, datasetIndex) => ({ datasetIndex, index: i }));
+  const at = { x: chart.scales.x.getPixelForValue(i), y: chart.chartArea.top };
+  chart.setActiveElements(spots);
+  chart.tooltip.setActiveElements(spots, at);
+  chart.update('none');
+  const rows = presentTip(entry, i);
+  if (announce) {
+    const d = m.days[i];
+    entry.live.textContent = dayLabel(d.date) + (d.date === m.today ? ' (today so far)' : '') + ': ' +
+      rows.map(([k, v]) => k + ' ' + v).join(', ');
+  }
+}
+
+function chartKeydown(entry, e) {
+  const n = entry.model.days.length;
+  if (!n || e.altKey || e.ctrlKey || e.metaKey) return;
+  const cur = entry.active === null ? n - 1 : entry.active;
+  let j;
+  if (e.key === 'ArrowLeft') j = cur - 1;
+  else if (e.key === 'ArrowRight') j = cur + 1;
+  else if (e.key === 'Home') j = 0;
+  else if (e.key === 'End') j = n - 1;
+  else return;
+  e.preventDefault();
+  focusDay(entry, entry.active === null && (e.key === 'ArrowLeft' || e.key === 'ArrowRight') ? cur : j, true);
+}
+
+// Put the latest data into a chart that exists (same instance, no animation).
+function syncChart(entry) {
+  const m = entry.model, chart = entry.chart;
+  chart.data.labels = m.labels;
+  chart.data.datasets.forEach((set, k) => { set.data = m.series[k]; });
+  chart.options.scales.y.max = m.top;
+  chart.options.scales.y.ticks.stepSize = m.step;
+  entry.canvas.setAttribute('aria-label', m.label);
+  chart.update('none');
+  if (entry.active === null) return;
+  // The same day stays selected (it may have moved when a new day was added), if it still exists.
+  const i = m.days.findIndex(d => d.date === entry.activeDate);
+  if (i < 0 || tipClear !== entry.clear) { entry.clear(); return; }
+  if (entry.kbd) focusDay(entry, i, false); else presentTip(entry, i);
+}
+
+function createChart(slot) {
+  const m = slot._model;
+  const canvas = h('canvas', { role: 'img', 'aria-label': m.label, tabindex: '0' });
+  const live = h('div', { class: 'sr-only', role: 'status' });
+  const box = h('div', { class: 'chart-box' }, canvas, live);
+  slot.append(box);
+  const entry = { key: m.key, box, canvas, live, model: m, theme: chartTheme(), active: null, activeDate: null, kbd: false, chart: null, clear: null };
+  // Clears the highlight when the tooltip is closed from outside (Escape, a tap elsewhere).
+  entry.clear = () => {
+    entry.active = null;
+    entry.kbd = false;
+    if (!entry.chart) return;
+    entry.chart.tooltip.setActiveElements([], { x: 0, y: 0 });
+    entry.chart.setActiveElements([]);
+    entry.chart.update('none');
+  };
+  canvas.addEventListener('keydown', e => chartKeydown(entry, e));
+  // Tabbing in shows the last day (what a pointer would not have to hunt for); a click does not.
+  canvas.addEventListener('focus', () => {
+    if (entry.chart && entry.active === null && canvas.matches(':focus-visible')) focusDay(entry, entry.model.days.length - 1, true);
+  });
+  canvas.addEventListener('blur', () => { if (entry.kbd) hideTip(); });
+  try {
+    entry.chart = new Chart(canvas, m.key === 'published' ? publishedConfig(entry) : runtimeConfig(entry));
+  } catch (err) {
+    box.remove();
+    throw err;
+  }
+  charts.set(m.key, entry);
+}
+
+// Make a slot show its chart: create it, or take over the existing one (the section around it was
+// rebuilt) and give it the new data. A slot with no width (inside a closed card) waits.
+function mountChart(slot) {
+  const m = slot._model, entry = charts.get(m.key);
+  try {
+    if (entry) {
+      if (entry.box.parentNode !== slot) slot.append(entry.box);
+      if (entry.model !== m) { entry.model = m; syncChart(entry); }
+    } else if (slot.isConnected && slot.clientWidth > 0) createChart(slot);
+  } catch (err) {
+    console.error(err);
+    slot.dataset.state = 'failed';
+    slot.querySelector('.chart-fallback').hidden = false;
+  }
+}
+
+function updateSlot(slot) {
+  slot.dataset.state = chartsState;
+  slot.querySelector('.chart-fallback').hidden = chartsState !== 'failed';
+  if (chartsState === 'ready') mountChart(slot);
+}
+
+function drawCharts() {
+  document.querySelectorAll('.chart-slot').forEach(updateSlot);
+}
+
+// Charts whose section is gone (the data has no days to show) are released.
+function dropOrphanCharts() {
+  for (const [key, entry] of charts) {
+    if (entry.box.isConnected) continue;
+    releaseTip(entry.clear);
+    entry.chart.destroy();
+    charts.delete(key);
+  }
+}
+
+function refreshChartTheme() {
+  charts.forEach(entry => { entry.theme = chartTheme(); entry.chart.update('none'); });
+}
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', refreshChartTheme);
+
+// Without the library every table opens, once; after that the reader decides.
+function openChartTables() {
+  document.querySelectorAll('details.table-view[data-key]').forEach(d => {
+    if (tableDefaulted.has(d.dataset.key)) return;
+    tableDefaulted.add(d.dataset.key);
+    d.open = true;
+  });
+}
+
+function setChartsState(next) {
+  if (next === chartsState) return;
+  chartsState = next;
+  if (next === 'failed') openChartTables();
+  drawCharts();
+}
+
+// The script tag sits after this script, so these listeners are in place before it can load or
+// fail. Load and error events do not bubble, hence the capture phase.
+document.addEventListener('load', e => {
+  if (e.target && e.target.id === 'chartjs') setChartsState(typeof Chart === 'function' ? 'ready' : 'failed');
+}, true);
+document.addEventListener('error', e => {
+  if (e.target && e.target.id === 'chartjs') setChartsState('failed');
+}, true);
+setTimeout(() => { if (chartsState === 'loading') setChartsState('failed'); }, CHART_WAIT_MS);
+
+function tableView(days, key, today) {
+  const open = openKeys.has('table-' + key) || (chartsState === 'failed' && !tableDefaulted.has('table-' + key));
+  return h('details', { class: 'table-view', 'data-key': 'table-' + key, open: open ? '' : null },
+    h('summary', { 'data-key': 'summary-' + key, text: 'Show as table' }),
+    h('div', { class: 'table-scroll', 'data-label': key === 'published' ? 'Images published per day, table' : 'Median run duration per day, table',
+        'data-key': 'scroll-' + key }, h('table', null,
+      h('thead', null, h('tr', null, ['Day (UTC)', 'Built', 'Linked', 'Runs', 'Median run'].map((t, i) => h('th', { class: i ? 'r' : '', text: t })))),
+      h('tbody', null, days.slice().reverse().map(d => h('tr', null,
+        h('td', { text: d.date + (d.date === today ? ' (today so far)' : '') }), h('td', { class: 'r num', text: d.built }), h('td', { class: 'r num', text: d.relinked }),
+        h('td', { class: 'r num', text: d.runs }), h('td', { class: 'r num', text: fmtDur(d.run_p50_s) })))))));
+}
+
+function slowestCard() {
+  const rows = snap.stats.slowest_builds_7d || [];
+  const body = [];
+  if (!rows.length) body.push(h('div', { class: 'empty', text: 'No builds in the last 7 days.' }));
+  else {
+    const max = Math.max(...rows.map(r => r.build_s || 0));
+    body.push(h('div', { class: 'barlist' }, rows.map(r => h('div', { class: 'row', 'data-search': haystack(r.image) },
+      h('div', { class: 'name', title: imageTitle(r.image) + '\n' + fmtBytes(r.compressed_bytes) + ' compressed', text: shortImage(r.image) }),
+      h('div', { class: 'bar' }, h('div', { style: 'width:calc(' + (100 * r.build_s / max).toFixed(1) + '% - 70px)' }),
+        h('span', { text: fmtDur(r.build_s) }))))), filterEmpty());
+  }
+  const card = histCard('slowest', 'span-6', 'Slowest builds', 'last 7 days', ...body);
+  card.setAttribute('data-filter-card', '');
+  return card;
+}
+
+function rebuiltCard() {
+  const rows = snap.stats.most_rebuilt_30d || [];
+  const body = [];
+  if (!rows.length) body.push(h('div', { class: 'empty', text: 'No image was built more than once.' }));
+  else {
+    body.push(h('table', null,
+      h('thead', { class: 'vh' }, h('tr', null, h('th', { text: 'Image' }), h('th', { class: 'r', text: 'Builds' }))),
+      h('tbody', null, rows.map(r => h('tr', { 'data-search': haystack(r.image) },
+        h('td', { class: 'img' }, h('div', { class: 'name', title: imageTitle(r.image), text: shortImage(r.image) })),
+        h('td', { class: 'r num nowrap', text: r.builds + ' builds' }))))));
+    body.push(filterEmpty());
+    body.push(h('div', { class: 'small muted', style: 'margin-top:8px', text: 'Usually mutable tags such as :latest that upstream re-pushes.' }));
+  }
+  const card = histCard('rebuilt', 'span-6', 'Rebuilt most often', 'last 30 days', ...body);
+  card.setAttribute('data-filter-card', '');
+  return card;
+}
+
+function runsCard() {
+  const rows = snap.runs || [];
+  const body = [];
+  if (!rows.length) body.push(h('div', { class: 'empty', text: 'No runs yet.' }));
+  else {
+    const badge = r => {
+      const b = runBadge(r);
+      return h('span', { class: 'state-badge', title: b.label }, h('i', { class: 'dot ' + b.cls, 'aria-hidden': 'true' }), b.label);
+    };
+    // On narrow screens the result moves under the run number; the text is the same.
+    body.push(h('div', { class: 'table-scroll', 'data-label': 'Recent runs', 'data-key': 'scroll-runs' }, h('table', null,
+      h('thead', null, h('tr', null, ['Run', 'Started', 'Duration', 'Checked', 'Built', 'Linked', 'Failed', 'Result']
+        .map((t, i) => h('th', { class: (i >= 2 && i <= 6 ? 'r' : '') + (i === 3 || i === 5 || i === 7 ? ' opt' : ''), text: t })))),
+      h('tbody', null, rows.map(r => h('tr', null,
+        h('td', { class: 'num nowrap' }, '#' + r.run_id + (r.dry_run ? ' (dry run)' : ''),
+          h('div', { class: 'small narrow-only', style: 'margin-top:2px' }, badge(r))),
+        h('td', { class: 'nowrap muted', title: fmtWhen(r.started_at) }, liveAgo(r.started_at)),
+        h('td', { class: 'r num nowrap' }, r.state === 'running' ? live('since', r.started_at) : fmtDur(r.duration_s)),
+        h('td', { class: 'r num opt', text: fmtNum(r.checked) }),
+        h('td', { class: 'r num', text: fmtNum(r.built) }),
+        h('td', { class: 'r num opt', text: fmtNum(r.relinked) }),
+        h('td', { class: 'r num' }, r.expand_failed ? fmtNum((r.failed || 0) - r.expand_failed) : fmtNum(r.failed),
+          r.expand_failed ? h('span', { class: 'cell-sub', text: '+ ' + r.expand_failed + ' tag listing' }) : null),
+        h('td', { class: 'opt' }, badge(r))))))));
+  }
+  const card = histCard('runs', 'span-12', 'Recent runs', null, ...body);
+  card.id = 'runs';
+  return card;
+}
+
+// ---------------------------------------------------------------- needs attention
+
+function alertItem(level, ...content) {
+  return h('li', { class: 'alert' + (level === 'critical' ? ' critical' : '') },
+    h('span', { class: 'icon', 'aria-hidden': 'true', text: '⚠' }), h('div', { class: 'body' }, ...content));
+}
+
+const NODE_HINT = 'On the node: cvmfs-sync-status show, then journalctl -u cvmfs-singularity-sync.';
+
+function nodeHint() {
+  return h('span', null, 'On the node: ', h('code', { text: 'cvmfs-sync-status show' }), ', then ',
+    h('code', { text: 'journalctl -u cvmfs-singularity-sync' }), '.');
+}
+
+// What needs a person: a stuck build, an interrupted or failed run, images that started failing
+// in the latest run. (Stale data and refresh failures have their own notices above the page.)
+function attentionItems() {
+  const sync = snap.sync || {};
+  const items = [];
+  const cur = snap.current;
+  if ((sync.state === 'running' || sync.state === 'cleanup') && sync.possibly_stuck) {
+    items.push(alertItem('warning',
+      h('strong', { text: 'Possibly stuck. ' }),
+      'The current phase' + (cur && cur.image ? ' of ' + shortImage(cur.image) : '') + ' has run longer than ' +
+      fmtDur(cur && cur.stuck_threshold_s) + ', the alert threshold (the larger of 2 hours and 3× the last build). ',
+      'Builds have no time limit, so the rest of the list waits until this one ends. ', nodeHint()));
+  }
+  if (sync.state === 'aborted') {
+    const lr = sync.last_run || {};
+    items.push(alertItem('critical', h('strong', { text: 'Sync interrupted. ' }),
+      'Run #' + (lr.run_id || sync.run_id) + ' stopped without finishing: ' + (sync.interrupted_reason || 'unknown reason') +
+      '. The next timer run will start a fresh pass. ', nodeHint()));
+  } else if (sync.state === 'idle' && (sync.last_run || {}).state === 'error') {
+    items.push(alertItem('critical', h('strong', { text: 'The last run ended with an error. ' }),
+      'Run #' + sync.last_run.run_id + ' did not finish normally. ', nodeHint()));
+  }
+  const fresh = (snap.failing || []).filter(isNewFailure);
+  if (fresh.length) {
+    const ids = failingIds(snap.failing || []);
+    const lines = fresh.slice(0, 3).map(f => {
+      return h('li', null, link(shortImage(f.image), '#' + ids.get(f.image)), ': ' + failureCause(f.last_error).lead.trim() +
+        (failureCause(f.last_error).link ? ' ' + failureCause(f.last_error).link.toLowerCase() + (failureCause(f.last_error).tail || '') : ''));
+    });
+    items.push(alertItem('critical',
+      h('strong', { text: fresh.length + (fresh.length === 1 ? ' image started failing' : ' images started failing') + ' in the latest run. ' }),
+      link('See Failing images', '#failing'), h('ul', null, lines,
+        fresh.length > 3 ? h('li', { text: 'and ' + (fresh.length - 3) + ' more' }) : null)));
+  }
+  return items;
+}
+
+function attentionRow() {
+  const items = attentionItems();
+  if (items.length) {
+    return h('section', { class: 'tier attention', 'aria-labelledby': 'attention-title' },
+      h('h2', { id: 'attention-title', text: 'Needs attention' }), h('ul', { class: 'alerts' }, items));
+  }
+  // Nothing abnormal in the data; the line stays out of the way while the data itself is in doubt.
+  const line = liveFn(el => { el.hidden = isStale() || lastFetchOk === false; }, 'p', { class: 'calm' });
+  line.append(h('i', { class: 'dot good', 'aria-hidden': 'true' }), 'Nothing needs attention.');
+  return line;
+}
+
+// ---------------------------------------------------------------- render
+
+// A structural fingerprint of a built node: tags, attributes and text. Time-dependent text is
+// built with live()/liveFn(), whose text and the attributes the tick maintains are left out, and
+// a chart slot stands for its data (data-sig). The open attribute of a details element is reader
+// state, not content.
+const TICKED_ATTRS = ['style', 'hidden', 'aria-label', 'data-level'];
+
+function fingerprint(node) {
+  if (node.nodeType === 3) return node.nodeValue;
+  const isLive = node.hasAttribute('data-live');
+  const parts = [node.tagName];
+  for (const a of node.attributes) {
+    if (a.name === 'open' || (isLive && TICKED_ATTRS.includes(a.name))) continue;
+    parts.push(a.name + '=' + a.value);
+  }
+  if (isLive || node.classList.contains('chart-slot')) return '<' + parts.join('|') + '/>';
+  let out = '<' + parts.join('|') + '>';
+  for (const c of node.childNodes) out += fingerprint(c);
+  return out + '</>';
+}
+
+function keyed(key, node) {
+  node.setAttribute('data-row', key);
+  return node;
+}
+
+function quiet(node) {
+  node.classList.add('quiet');
+  return node;
+}
+
+function chartCards(days, today) {
+  return h('div', { class: 'grid' },
+    histCard('published', 'span-6 chart', 'Images published per day', 'last 30 days, UTC',
+      h('div', { class: 'chart-intro' },
+        h('div', { class: 'legend' },
+          h('span', null, h('i', { style: 'background:var(--series-1)' }), 'Built'),
+          h('span', null, h('i', { style: 'background:var(--series-2)' }), 'Linked')),
+        h('p', { class: 'chart-note', text: LINKED_NOTE + ' The dashed bar is today so far.' })),
+      chartSlot('published', days, today), tableView(days, 'published', today)),
+    histCard('runtime', 'span-6 chart', 'Median run duration per day', 'last 30 days, UTC',
+      h('div', { class: 'chart-intro' },
+        h('p', { class: 'chart-note', text: 'The middle run time of the runs that finished each day. A day without a finished run has no point.' })),
+      chartSlot('runtime', days, today), tableView(days, 'runtime', today)));
+}
+
+function buildRows(sync) {
+  if (sync.state === 'unknown') {
+    return [keyed('empty', h('div', { class: 'card empty', text: 'No sync runs have been recorded yet.' }))];
+  }
+  const days = snap.stats.daily || [];
+  const today = (snap.generated_at || '').slice(0, 10);
+  const running = sync.state === 'running' || sync.state === 'cleanup';
+  const first = currentCard(sync, snap.current);
+  const topCards = running ? [first, runCard(sync, snap.current)] : [first];
+  const stats = isPhone()
+    ? histCard('stats', 'span-12', 'Statistics', null, tilesHead(), tiles())
+    : h('div', { class: 'span-12' }, h('div', { class: 'section-head' }, h('h3', { text: 'Statistics' })), tilesHead(), tiles());
+  return [
+    keyed('attention', attentionRow()),
+    keyed('top', h('div', { class: 'grid' }, topCards)),
+    keyed('queue', h('div', { class: 'grid' }, nextCard(), addedCard())),
+    keyed('failing', h('div', { class: 'grid' }, failingCard())),
+    keyed('published', h('div', { class: 'grid' }, changesCard())),
+    keyed('hist-head', h('h2', { class: 'tier-head', id: 'history', text: 'History' })),
+    keyed('stats', quiet(h('div', { class: 'grid' }, stats))),
+    keyed('charts', quiet(chartCards(days, today))),
+    keyed('stats-cards', quiet(h('div', { class: 'grid' }, slowestCard(), rebuiltCard()))),
+    keyed('runs', quiet(h('div', { class: 'grid' }, runsCard()))),
+    keyed('recent', quiet(h('div', { class: 'grid' }, recentCard()))),
+  ];
+}
+
+function render() {
+  // Transactional: everything is built into detached nodes first (any throw leaves the page
+  // exactly as it was); the pill, title, repository name, content and banners are committed
+  // together only after the whole build has succeeded.
+  //
+  // Refreshes keep what the reader was doing: sections whose content did not change are left
+  // alone (nothing is rebuilt when nothing changed), open tables stay open, and focus, the
+  // active chart bar and its tooltip are put back on the equivalent element.
+  const sync = snap.sync || {};
+  openKeys = new Set([...document.querySelectorAll('#app details[data-key][open]')].map(d => d.dataset.key));
+  const sig = currentSignal();
+  const pill = buildPill(sig);
+  const repo = snap.repository || '';
+  const rows = buildRows(sync);
+  rows.forEach(node => { node._fp = fingerprint(node); });
+  // The chart models are built together with the rows (chartSlot), so data that cannot be
+  // drawn has already thrown by here; the charts themselves are drawn after the commit.
+  const banners = buildBanners();
+
+  // Commit. Nothing above touched the page.
+  document.getElementById('repo').textContent = repo;
+  commitSignal(sig, pill);  // new pill: the dot pulses again
+  const kept = commitRows(rows);
+  commitBanners(banners);
+  document.getElementById('app').setAttribute('aria-busy', 'false');
+  document.getElementById('pause').hidden = false;
+  document.getElementById('q').disabled = false;
+  // New sections get their charts now that they are attached and have a width: a chart that
+  // already exists moves into its new slot and takes the new data (same instance, so an open
+  // tooltip stays), and the tables open when the charts could not be loaded.
+  try {
+    kept.fresh.forEach(node => node.querySelectorAll('.chart-slot').forEach(updateSlot));
+    dropOrphanCharts();
+  } catch (e) { console.error(e); }
+  // Everything after the commit is cosmetic and runs on a page that is already updated: each step
+  // is isolated, so a throw in one is logged and can neither undo the new data nor hide the page.
+  const after = [
+    ['open tables', () => { if (chartsState === 'failed') openChartTables(); }],
+    ['scrollable regions', markScrollables],
+    ['focus', () => restoreFocus(kept.focusKey)],
+    ['help links', renderHelpLinks],
+    ['filter', applyFilter],
+    ['search', renderSearch],
+    ['hash', () => handleHash(false)],
+  ];
+  for (const [name, step] of after) {
+    try { step(); } catch (e) { console.error('render step failed (' + name + ')', e); }
+  }
+}
+
+// Put the new sections in place of the old ones, replacing only those whose fingerprint changed.
+function commitRows(rows) {
+  const app = document.getElementById('app');
+  const active = document.activeElement;
+  const focusKey = active && active !== document.body && app.contains(active) ? active.dataset.key || null : null;
+  const old = [...app.children];
+  const sameShape = old.length === rows.length && old.every((o, i) => o.dataset.row === rows[i].dataset.row);
+  const fresh = [];
+  if (!sameShape) {
+    app.replaceChildren(...rows);
+    fresh.push(...rows);
+  } else {
+    rows.forEach((node, i) => {
+      if (old[i]._fp !== node._fp) { old[i].replaceWith(node); fresh.push(node); }
+    });
+  }
+  return { fresh, focusKey };
+}
+
+function restoreFocus(key) {
+  if (!key) return;
+  const cur = document.activeElement;
+  if (cur && cur.isConnected && cur.dataset && cur.dataset.key === key) return;
+  const el = document.querySelector('[data-key="' + CSS.escape(key) + '"]');
+  if (!el) return;
+  el.focus({ preventScroll: true });
+}
+
+function chartSlot(key, days, today) {
+  const el = h('div', { class: 'chart-slot', 'data-chart': key,
+      'data-sig': today + '|' + days.map(d => [d.date, d.built, d.relinked, d.runs, d.run_p50_s].join(',')).join(';') },
+    h('p', { class: 'chart-fallback', text: CHART_FALLBACK_NOTE, hidden: chartsState === 'failed' ? null : '' }));
+  el._model = chartModel(key, days, today);
+  return el;
+}
+
+// A scrollable table wrapper that really overflows must be reachable by keyboard and named.
+function markScrollables() {
+  document.querySelectorAll('.table-scroll[data-label]').forEach(el => {
+    if (el.scrollWidth > el.clientWidth + 1) {
+      el.setAttribute('role', 'region');
+      el.setAttribute('aria-label', el.dataset.label);
+      el.setAttribute('tabindex', '0');
+    } else {
+      el.removeAttribute('role'); el.removeAttribute('aria-label'); el.removeAttribute('tabindex');
+    }
+  });
+}
+document.addEventListener('toggle', e => {
+  markScrollables();
+  // A chart inside a History card that was closed had no width to draw at; draw it when it opens.
+  if (e.target.classList && e.target.classList.contains('hist') && e.target.open) drawCharts();
+}, true);
+
+// Crossing the phone breakpoint changes the History tier from cards to disclosures.
+phoneQuery.addEventListener('change', () => {
+  if (!snap) return;
+  try { render(); } catch (e) { console.error(e); }
+});
+
+let resizeTimer = null;
+let lastWidth = innerWidth;
+addEventListener('resize', () => {
+  if (innerWidth === lastWidth) return;
+  lastWidth = innerWidth;
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => { hideTip(); drawCharts(); markScrollables(); }, 150);
+});
+
+// ---------------------------------------------------------------- links, hash, filter
+
+// Header and footer links: how to add an image, the image list (when the data says where it is),
+// where to report a problem, and the repository.
+let shownListUrl = undefined;
+
+function imageListUrl() {
+  const src = snap && snap.sync && snap.sync.source;
+  return typeof src === 'string' && /^https:\/\//.test(src) ? src : null;
+}
+
+function renderHelpLinks() {
+  const url = imageListUrl();
+  if (url === shownListUrl) return;
+  shownListUrl = url;
+  document.getElementById('help-links').replaceChildren(
+    link('How to add an image', HOWTO_URL),
+    url ? link('Image list', url) : null,
+    link('Report a problem', ISSUES_URL),
+    link('Repository', REPO_URL));
+}
+
+// A link to #failing or #fail-<image> lands on its target, which is highlighted (:target, and a
+// class for the moment after a refresh replaced the element that was the target).
+let handledHash = null;
+
+// The fragment as text. A malformed escape (#% or #a%E0%A4%A) is a typo in a link, not an error:
+// it is used as it is.
+function decodeHash(raw) {
+  try { return decodeURIComponent(raw); } catch (e) { return raw; }
+}
+
+function handleHash(force) {
+  const id = decodeHash(location.hash.slice(1));
+  document.querySelectorAll('.target-hl').forEach(el => { if (el.id !== id) el.classList.remove('target-hl'); });
+  if (!id) { handledHash = null; return; }
+  const el = document.getElementById(id);
+  const first = force || handledHash !== id;
+  handledHash = id;
+  if (!el) return;
+  el.classList.add('target-hl');
+  if (!first) return;
+  // Open what holds the target, so that it can be seen.
+  for (let p = el.parentElement; p; p = p.parentElement) if (p.tagName === 'DETAILS') p.open = true;
+  el.scrollIntoView({ block: 'start' });
+}
+addEventListener('hashchange', () => handleHash(true));
+
+// The search box filters every list on the page to the rows that contain the text.
+// What a pasted name is reduced to before matching. The names in the lists are the exporter's
+// canonical ones (registry.hub.docker.com/library/debian:latest, with the short form debian:latest
+// searched too), so every spelling of a Docker Hub image is reduced to the part that follows the
+// registry: docker.io/library/debian:latest, docker.io/debian, index.docker.io/..., the Hub's
+// own pages (hub.docker.com/_/debian, hub.docker.com/r/org/name). Other registries keep their
+// host, so quay.io/x/y never finds a Docker Hub image. A /cvmfs/ path is kept as a path.
+const DOCKER_HUB_HOST = /^(?:(?:index\.|registry-1\.|registry\.)?docker\.io|registry\.hub\.docker\.com)\//;
+function normQuery(text) {
+  let q = text.trim().toLowerCase().replace(/^(docker|https?):\/\//, '');
+  q = q.replace(/[?#].*$/, '');
+  if (q.startsWith('/cvmfs/')) return q.replace(/\/+$/, '');
+  q = q.replace(/\/+$/, '');
+  const page = /^(?:www\.)?hub\.docker\.com\/(?:_|r)\//.test(q);
+  if (page) q = q.replace(/^[^/]*\/(?:_|r)\//, 'registry.hub.docker.com/').replace(/\/(?:tags|general)$/, '');
+  return q.replace(DOCKER_HUB_HOST, '').replace(/\/+$/, '');
+}
+
+// The part of a /cvmfs/<repository>/ path that names the image; rows are matched by name.
+function rowQuery(q) {
+  return q.replace(/^\/cvmfs\/[^/]*\//, '');
+}
+
+function applyFilter() {
+  const q = rowQuery(normQuery(query));
+  const app = document.getElementById('app');
+  app.querySelectorAll('[data-search]').forEach(el => {
+    const hide = !!q && !el.dataset.search.includes(q);
+    el.classList.toggle('filtered', hide);
+    const after = el.nextElementSibling;
+    if (after && after.hasAttribute('data-detail')) after.classList.toggle('filtered', hide);
+  });
+  app.querySelectorAll('[data-filter-head]').forEach(el => el.classList.toggle('filtered', !!q));
+  app.querySelectorAll('[data-filter-scope]').forEach(el => {
+    el.classList.toggle('filtered', !!q && !el.querySelector('[data-search]:not(.filtered)'));
+  });
+  app.querySelectorAll('[data-filter-card]').forEach(card => {
+    const note = card.querySelector('.filter-empty');
+    if (note) note.hidden = !q || !!card.querySelector('[data-search]:not(.filtered)');
+  });
+}
+
+// ---------------------------------------------------------------- search
+
+// The lookup: every list entry with its images, from entries.json when there is one, else only
+// what the status data lists (recent checks, failures, what is next).
+// The lookup file is trusted only when it is served next to status.json: http or https, the same
+// origin, and in the directory of the data URL or below it (a path-style bucket endpoint holds
+// other buckets under the same origin; data:, blob: and file: URLs are never followed).
+function resolveEntriesUrl(raw, dataUrl) {
+  if (typeof raw !== 'string') return null;
+  try {
+    const url = new URL(raw, dataUrl);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+    if (url.origin !== dataUrl.origin) return null;
+    const dir = dataUrl.pathname.slice(0, dataUrl.pathname.lastIndexOf('/') + 1);
+    return url.pathname.startsWith(dir) ? url : null;
+  } catch (e) { return null; }
+}
+
+function entriesUrl() {
+  return snap ? resolveEntriesUrl(snap.entries_url, DATA_URL) : null;
+}
+
+// entries.json as the page can use it: schema 1 and a list of entries, from which every record
+// that is not an object with an array of images is dropped, and so is every image without a
+// name. Anything else makes the whole file unusable (null), and the search falls back to the
+// images on the page.
+function validEntries(data) {
+  if (!data || typeof data !== 'object' || data.schema !== 1 || !Array.isArray(data.entries)) return null;
+  const str = v => typeof v === 'string' ? v : undefined;
+  const entries = [];
+  for (const e of data.entries) {
+    if (!e || typeof e !== 'object' || !Array.isArray(e.t) || typeof e.e !== 'string') continue;
+    const t = [];
+    for (const it of e.t) {
+      if (!it || typeof it !== 'object' || typeof it.i !== 'string') continue;
+      t.push({ i: it.i, p: str(it.p), o: str(it.o), c: str(it.c), u: str(it.u), f: str(it.f), x: str(it.x) });
+    }
+    entries.push({ e: e.e, n: typeof e.n === 'number' ? e.n : null, w: e.w === true, t });
+  }
+  return { schema: 1, entries };
+}
+
+function entriesFresh() {
+  return !!entriesState.data && Date.now() - entriesState.at < ENTRIES_TTL_MS;
+}
+
+async function loadEntries() {
+  const url = entriesUrl();
+  if (!url || entriesState.promise || entriesFresh()) return;
+  if (entriesState.failedAt && Date.now() - entriesState.failedAt < 60000) return;
+  entriesState.status = entriesState.data ? 'ok' : 'loading';
+  entriesState.promise = (async () => {
+    try {
+      const data = await fetchJSON(url);
+      const valid = validEntries(data);
+      if (!valid) throw new FetchFailure('invalid');
+      entriesState.data = valid;
+      entriesState.at = Date.now();
+      entriesState.failedAt = 0;
+      entriesState.status = 'ok';
+    } catch (e) {
+      entriesState.failedAt = Date.now();
+      entriesState.status = entriesState.data ? 'ok' : 'error';
+    } finally {
+      entriesState.promise = null;
+      try { renderSearch(true); } catch (e) { console.error(e); }
+    }
+  })().catch(e => console.error(e));
+}
+
+// Records for the lookup from the status data alone: an image per row of the lists it carries.
+function pageEntries() {
+  const byImage = new Map();
+  const get = img => { if (!byImage.has(img)) byImage.set(img, { i: img, p: cvmfsPath(img) }); return byImage.get(img); };
+  (snap.recent || []).forEach(r => { const it = get(r.image); if (!it.o) { it.o = r.outcome; it.c = r.finished_at; } });
+  (snap.recent_changes || []).forEach(r => {
+    const it = get(r.image);
+    if (!it.o) { it.o = r.outcome; it.c = r.finished_at; }
+    if (!it.u) it.u = r.finished_at;
+  });
+  (snap.failing || []).forEach(f => {
+    const it = get(f.image);
+    it.o = f.outcome; it.f = f.failing_since; it.x = f.last_error; it.c = f.last_failed_at;
+    if (f.outcome === 'expand_failed') delete it.p;
+  });
+  if (snap.current && snap.current.image) { const it = get(snap.current.image); if (!it.o) it.o = 'checking'; }
+  (snap.next || []).forEach(n => { if (n.image) get(n.image); });
+  const out = [...byImage.values()].map(it => ({ e: it.i, n: null, w: false, t: [it] }));
+  (snap.next || []).forEach(n => { if (!n.image && n.entry) out.push({ e: n.entry, n: null, w: n.kind === 'wildcard', t: [] }); });
+  return out;
+}
+
+function lookupSource() {
+  if (entriesState.data) return { full: true, entries: entriesState.data.entries };
+  return { full: false, entries: pageEntries() };
+}
+
+function findMatches(q, entries) {
+  const out = [];
+  const path = q.startsWith('/cvmfs/');
+  for (const e of entries) {
+    let any = false;
+    for (const it of e.t) {
+      if (path ? !!it.p && it.p.toLowerCase().includes(q) : haystack(it.i).includes(q)) { out.push({ entry: e, item: it }); any = true; }
+    }
+    if (path) continue;
+    // A pattern entry such as org/tool:1.* matches by its text even when no tag matched.
+    if (!any && (!e.t.length || e.w) && haystack(e.e).includes(q)) out.push({ entry: e, item: null });
+  }
+  return out;
+}
+
+function matchLine(m, total) {
+  const { entry, item } = m;
+  const name = item ? shortImage(item.i) : entry.e;
+  const li = h('li', { 'data-match': '' });
+  const place = entry.n ? 'entry ' + entry.n + (total ? ' of ' + total : '') : null;
+  const status = h('div', { class: 'm-status' });
+  let mark = 'unchanged';
+  let path = null;
+  if (!item) {
+    mark = 'verified';
+    status.append(h('strong', { text: 'In the image list' }), place ? ' at ' + place : '',
+      entry.w ? ' (wildcard, ' + (entry.t.length ? entry.t.length + ' tags known' : 'no tags known yet') + ')' : '', '.');
+  } else if (item && (item.o === 'failed' || item.o === 'expand_failed')) {
+    mark = item.o;
+    status.append(h('strong', { text: item.o === 'expand_failed' ? 'Tag listing failing' : 'Failing' }),
+      item.f ? ' since ' + fmtDay(item.f) : '', '. ');
+    const c = failureCause(item.x);
+    status.append(...[c.lead, c.link ? link(c.link, ISSUES_URL) : null, c.tail || ''].filter(Boolean));
+    const failId = failingIds(snap.failing || []).get(item.i);
+    if (failId) status.append(' ', link('Details', '#' + failId));
+  } else if (item && AVAILABLE.includes(item.o)) {
+    mark = item.o === 'unchanged' || item.o === 'verified' ? 'unchanged' : item.o;
+    status.append(...[h('strong', { text: 'On CVMFS' }), item.u ? '. Published, unchanged since ' + fmtDay(item.u) : '. Last checked ', item.u ? null : liveAgo(item.c), '.'].filter(Boolean));
+    if (item.p) path = pathRow(item.i, name);
+  } else if (item && item.o === 'checking') {
+    status.append(h('strong', { text: 'Being processed now' }), '.');
+    if (item.p) path = pathRow(item.i, name);
+  } else {
+    // Listed, but no check has finished yet.
+    mark = 'verified';
+    const info = queueInfo(entry.n);
+    status.append(h('strong', { text: 'Queued' }), place ? ' at ' + place : '');
+    if (info && info.kind === 'queued') { const t = reachText(info); if (t) status.append('; ', t); }
+    else if (info && info.kind === 'now') status.append('; being processed now');
+    else if (info && info.kind === 'stuck') status.append('; waiting on the current build');
+    else if (snap.sync.state !== 'running') status.append('; the next run checks it');
+    status.append('.');
+  }
+  li.append(...[h('div', { class: 'm-name' }, h('i', { class: 'mark ' + mark, 'aria-hidden': 'true' }), name), status, path].filter(Boolean));
+  return li;
+}
+
+let countTimer = null;
+let announced = null;   // {q, count}: what the live count currently says
+
+function renderSearch(flush) {
+  const panel = document.getElementById('search-panel');
+  document.getElementById('q-clear').hidden = !query;
+  const q = normQuery(query);
+  const el = document.getElementById('search-count');
+  if (!q) {
+    panel.hidden = true;
+    announced = null;
+    clearTimeout(countTimer);
+    el.textContent = '';
+    return;
+  }
+  panel.hidden = false;
+  const src = lookupSource();
+  const loading = !src.full && !!entriesUrl() && entriesState.status === 'loading';
+  const matches = snap ? findMatches(q, src.entries) : [];
+  const total = src.full ? src.entries.length : null;
+  const note = document.getElementById('search-note');
+  const list = document.getElementById('search-list');
+
+  let noteText = '';
+  if (loading) noteText = 'Looking in the full image list…';
+  else if (!src.full) noteText = 'Full lookup is unavailable, so this searches only the images shown on this page.';
+  // Old data is better than none, but it is said how old: the list could not be refreshed.
+  else if (!entriesFresh() && (!entriesUrl() || entriesState.failedAt)) noteText = 'Image list as of ' + fmtClock(entriesState.at / 1000);
+  if (note.textContent !== noteText) note.textContent = noteText;
+
+  const nodes = matches.slice(0, MAX_MATCHES).map(m => matchLine(m, total));
+  if (matches.length > MAX_MATCHES) nodes.push(h('li', { class: 'more', text: 'and ' + (matches.length - MAX_MATCHES) + ' more' }));
+  if (!matches.length && !loading) {
+    nodes.push(h('li', null, src.full
+      ? h('div', null, 'Not in the image list. ', link('See how to add an image', HOWTO_URL))
+      : h('div', null, 'Nothing on this page matches, and without the full list this does not show whether the image is on CVMFS. ',
+        link('See how to add an image', HOWTO_URL))));
+  }
+  // Rebuilt only when its content changed, so a refresh does not take focus off a Copy button.
+  const holder = h('ul', null, nodes);
+  const fp = fingerprint(holder);
+  if (list._fp !== fp) {
+    const focused = document.activeElement && list.contains(document.activeElement) ? document.activeElement.getAttribute('aria-label') : null;
+    list.replaceChildren(...holder.childNodes);
+    list._fp = fp;
+    if (focused) {
+      const again = [...list.querySelectorAll('button')].find(b => b.getAttribute('aria-label') === focused);
+      if (again) again.focus();
+    }
+  }
+
+  // The count is the one announced text: once per query (typing is debounced), and again only
+  // when the number itself changes for the same query, never merely because the data refreshed.
+  if (loading) return;
+  const count = matches.length;
+  if (announced && announced.q === q && announced.count === count) return;
+  clearTimeout(countTimer);
+  if (flush === true || (announced && announced.q === q)) {
+    announced = { q, count };
+    el.textContent = count ? count + (count === 1 ? ' match' : ' matches') : 'No match';
+  } else {
+    countTimer = setTimeout(() => renderSearch(true), 400);
+  }
+}
+
+function onQuery() {
+  query = document.getElementById('q').value.trim();
+  if (query) loadEntries();
+  applyFilter();
+  renderSearch();
+}
+
+function clearSearch() {
+  const input = document.getElementById('q');
+  input.value = '';
+  query = '';
+  applyFilter();
+  renderSearch();
+}
+
+document.getElementById('q').addEventListener('input', onQuery);
+document.getElementById('q-clear').addEventListener('click', () => { clearSearch(); document.getElementById('q').focus(); });
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Escape' || !query) return;
+  const t = e.target;
+  if (t === document.body || (t.closest && t.closest('[role="search"]'))) { e.preventDefault(); clearSearch(); }
+});
+
+// ---------------------------------------------------------------- banners and updates
+
+// The banners live in a role="status" region. Its content is only touched when the banner
+// text changes, because tick() calls this every second and every touch would be announced.
+// What changes every second (the age of the data and the countdown to the next try) is in
+// #banner-extra, outside the region, directly under the refresh-failure banner.
+let shownBanners = '';
+let shownGenerated = null;
+
+function buildBanners() {
+  const out = [];
+  let refreshing = false;
+  const gen = ts(snap && snap.generated_at);
+  if (snap && typeof snap.schema === 'number' && snap.schema > SUPPORTED_SCHEMA) {
+    out.push(h('div', { class: 'banner' }, h('span', { class: 'icon', 'aria-hidden': 'true', text: '⚠' }),
+      h('span', null, h('strong', { text: 'Newer data format. ' }),
+        'The data uses schema ' + snap.schema + ', but this page understands schema ' + SUPPORTED_SCHEMA +
+        '. Some figures may be missing or wrong; reload the page to get the latest version.')));
+  }
+  if (gen && isStale()) {
+    // An absolute time: relative text would change every minute and be announced each time.
+    out.push(h('div', { class: 'banner' }, h('span', { class: 'icon', 'aria-hidden': 'true', text: '⚠' }),
+      h('span', null, h('strong', { text: 'Status data is stale. ' }),
+        'It was last updated ' + fmtStamp(gen) + '. The sync node or its status exporter may be down; the figures below were true at that time.')));
+  }
+  if (snap && lastFetchOk === false && lastFailure) {
+    refreshing = true;
+    out.push(h('div', { class: 'banner critical joined' }, h('span', { class: 'icon', 'aria-hidden': 'true', text: '⚠' }),
+      h('span', { text: 'Could not refresh (' + FAILURE_SHORT[lastFailure.kind](lastFailure) + '). Showing data from ' +
+        (gen ? fmtClock(gen) : 'an earlier update') + '.' })));
+  }
+  return { nodes: out, key: out.map(n => n.textContent).join('\n'), generated: snap ? snap.generated_at : null, refreshing };
+}
+
+function commitBanners(b) {
+  if (b.key !== shownBanners) {
+    document.getElementById('banners').replaceChildren(...b.nodes);
+    shownBanners = b.key;
+  }
+  syncExtra(b.refreshing);
+  if (b.generated && b.generated !== shownGenerated && ts(b.generated) !== null) {
+    shownGenerated = b.generated;
+    document.getElementById('updated').replaceChildren('Updated ', h('span', { title: fmtWhen(b.generated) }, liveAgo(b.generated, true)));
+    document.getElementById('footer-meta').textContent = 'Data from ' + DATA_HOST + ' · schema ' + snap.schema + ', generated ' + fmtWhen(b.generated);
+  }
+}
+
+// "That data is 2m old. Next try in 24 s." and the Retry button; not in a live region.
+function syncExtra(show) {
+  const box = document.getElementById('banner-extra');
+  box.hidden = !show;
+  if (!show) { if (box.firstChild) box.replaceChildren(); return; }
+  if (!box.firstChild) {
+    box.append(h('span', { id: 'refresh-age' }),
+      h('button', { class: 'btn-primary', type: 'button', 'data-key': 'retry-refresh', onclick: () => poll(true) }, 'Retry now'));
+  }
+  const gen = ts(snap.generated_at);
+  const next = inflight ? 'Trying again now…'
+    : nextAt === null ? 'Paused while this tab is hidden'
+    : 'Next try in ' + Math.max(0, Math.ceil((nextAt - Date.now()) / 1000)) + ' s.';
+  const text = (gen !== null ? 'That data is ' + fmtDur(realNow() - gen, true) + ' old. ' : '') + next;
+  const el = document.getElementById('refresh-age');
+  if (el.textContent !== text) el.textContent = text;
+}
+
+function renderBanners() { commitBanners(buildBanners()); }
+
+// Reading something: a text selection on the page, or the pointer over a chart. A refresh would
+// replace what is being read, so it waits.
+function readerBusy() {
+  const a = document.activeElement;
+  const inField = a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA');
+  const sel = getSelection();
+  if (!inField && sel && !sel.isCollapsed && sel.toString().trim() !== '') return true;
+  return overChart;
+}
+
+// Why newly received data is not shown yet: 'paused' until the reader resumes, 'busy' while they
+// are reading (a selection, the pointer over a plot) but for no longer than HOLD_MAX_MS.
+function holdReason(isPaused, busy, heldMs) {
+  if (isPaused) return 'paused';
+  return busy && heldMs < HOLD_MAX_MS ? 'busy' : null;
+}
+
+// Only the plot area counts: the rest of the chart card (legend, note, table) is not read by moving over a chart.
+document.addEventListener('pointerover', e => { overChart = !!(e.target.closest && e.target.closest('.chart-box')); });
+document.addEventListener('pointerout', e => { if (!e.relatedTarget) overChart = false; });
+document.addEventListener('selectionchange', () => { if (pending) applyPending(); });
+
+function updatePauseNote() {
+  const note = document.getElementById('pause-note');
+  const text = !pending ? '' : paused ? 'Updates paused, new data available' : 'New data available';
+  if (note.textContent !== text) note.textContent = text;
+}
+
+// Show the newest data that was held back, if nothing holds it back any more.
+function applyPending() {
+  if (!pending || holdReason(paused, readerBusy(), Date.now() - heldSince)) return;
+  const data = pending;
+  pending = null;
+  try {
+    applyData(data);
+    lastFetchOk = true;
+    lastFailure = null;
+    shownFailure = null;
+  } catch (err) {
+    lastFetchOk = false;
+    lastFailure = err instanceof FetchFailure ? err : new FetchFailure('render');
+    renderBanners();
+  }
+  updatePauseNote();
+}
+
+document.getElementById('pause').addEventListener('click', e => {
+  paused = !paused;
+  e.currentTarget.setAttribute('aria-pressed', String(paused));
+  if (!paused) applyPending();
+  updatePauseNote();
+});
+
+function tick() {
+  document.querySelectorAll('[data-live]').forEach(updateLive);
+  if (snap) { refreshSignal(); renderBanners(); applyPending(); } else updateRetry();
+}
+
+// ---------------------------------------------------------------- loading and errors
+
+function showSignal() {
+  const sig = currentSignal();
+  commitSignal(sig, buildPill(sig));
+}
+
+function renderSkeleton() {
+  const line = (w, extra) => h('div', { class: 'sk-line' + (extra ? ' ' + extra : ''), style: 'width:' + w });
+  const skCard = (span, title, ...body) => h('section', { class: 'card sk ' + span, 'aria-hidden': title ? null : 'true' },
+    title ? cardHead(2, title) : h('div', { class: 'card-head' }, line('40%', 'last')), ...body);
+  showSignal();
+  document.getElementById('app').replaceChildren(
+    h('div', { class: 'grid' },
+      skCard('span-8', 'Loading sync status from ' + DATA_HOST,
+        line('55%', 'tall'), line('35%'),
+        h('div', { class: 'sk-block' }, line('120px', 'tall'), line('90px', 'tall')),
+        line('100%'), line('80%', 'last')),
+      skCard('span-4', null, line('50%', 'tall'), line('100%'), line('100%'), line('70%', 'last'))),
+    h('div', { class: 'grid' },
+      skCard('span-4', null, line('90%'), line('75%'), line('85%'), line('60%', 'last')),
+      skCard('span-8', null, line('100%'), line('100%'), line('100%'), line('100%'), line('65%', 'last'))));
+}
+
+const FAILURE_SHORT = {
+  timeout: () => 'the request timed out',
+  http: f => 'HTTP ' + f.status,
+  network: () => 'network error or blocked by CORS',
+  invalid: () => 'the response was not valid',
+  render: () => 'the data could not be displayed',
+};
+
+function failureSentence(f) {
+  switch (f.kind) {
+    case 'timeout': return 'The request timed out after ' + (FETCH_TIMEOUT_MS / 1000) + ' seconds without a complete answer.';
+    case 'http': return 'The data host answered with HTTP ' + f.status + (f.statusText ? ' (' + f.statusText + ')' : '') + ', so the file is missing or not readable.';
+    case 'network': return 'No readable response from ' + DATA_HOST + ': the server may be unreachable, or its CORS rule may not allow this page\'s origin (' + location.origin + ').';
+    case 'render':
+      return typeof f.schema === 'number' && f.schema > SUPPORTED_SCHEMA
+        ? 'The data is in a newer format (schema ' + f.schema + ') than this page understands (schema ' + SUPPORTED_SCHEMA + '), so it could not be displayed. Reload the page to get the latest version.'
+        : 'The data arrived, but this page could not display it. It may be damaged or from an incompatible version.';
+    default: return 'The response was not valid status data: it is not JSON or lacks the schema, sync or stats fields.';
+  }
+}
+
+function renderLoadError(f) {
+  const key = f.kind + ':' + (f.status || '');
+  if (shownFailure === key) return;
+  shownFailure = key;
+  document.getElementById('app').setAttribute('aria-busy', 'false');
+  showSignal();   // a neutral "No data", not an alarm: the sync itself is not affected
+  document.getElementById('updated').replaceChildren();
+  // A different failure kind updates the sentence in place, so a focused "Retry now" keeps focus.
+  const text = document.getElementById('load-error-text');
+  if (text) { text.textContent = failureSentence(f); updateRetry(); return; }
+  // Only the heading, the plain-language lead and the failure sentence are in the live region; the
+  // URL, the button and the per-second countdown stay outside it so they are not announced repeatedly.
+  document.getElementById('app').replaceChildren(
+    h('section', { class: 'card load-error' },
+      h('div', { role: 'alert' },
+        h('div', { class: 'alert-head' },
+          h('span', { class: 'icon', 'aria-hidden': 'true', text: '⚠' }),
+          h('h2', { text: 'Could not load the sync status' })),
+        h('p', { text: 'This page cannot reach its status data. The sync itself is not affected and may be running normally.' }),
+        h('h3', { text: 'Details for maintainers' }),
+        h('p', { id: 'load-error-text', text: failureSentence(f) })),
+      h('div', { class: 'url', text: DATA_URL.href }),
+      h('p', { class: 'origin', text: 'This page\'s origin: ' + location.origin }),
+      h('div', { class: 'actions' },
+        h('button', { class: 'btn-primary', type: 'button', 'data-key': 'retry', onclick: () => poll(true) }, 'Retry now'),
+        h('span', { class: 'muted', id: 'retry-count' }))));
+  updateRetry();
+}
+
+function updateRetry() {
+  const el = document.getElementById('retry-count');
+  if (!el) return;
+  el.textContent = inflight ? 'Trying again now…'
+    : nextAt === null ? 'Paused while this tab is hidden'
+    : 'Trying again in ' + Math.max(0, Math.ceil((nextAt - Date.now()) / 1000)) + ' s';
+}
+
+// ---------------------------------------------------------------- fetching
+
+class FetchFailure extends Error {
+  constructor(kind, status, statusText) { super(kind); this.kind = kind; this.status = status; this.statusText = statusText; }
+}
+
+// One rule for every file the page reads: revalidate, give up after FETCH_TIMEOUT_MS, and say
+// what kind of failure it was.
+async function fetchJSON(url) {
+  const ctl = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; ctl.abort(); }, FETCH_TIMEOUT_MS);
+  try {
+    let res;
+    try { res = await fetch(url, { cache: 'no-cache', signal: ctl.signal }); }
+    catch (e) { throw new FetchFailure(timedOut ? 'timeout' : 'network'); }
+    if (!res.ok) throw new FetchFailure('http', res.status, res.statusText);
+    try { return await res.json(); }
+    catch (e) { throw new FetchFailure(timedOut ? 'timeout' : 'invalid'); }
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchSnapshot() {
+  const data = await fetchJSON(DATA_URL);
+  const obj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
+  if (!obj(data) || typeof data.schema !== 'number' || !obj(data.sync) || !obj(data.stats)) throw new FetchFailure('invalid');
+  return data;
+}
+
+function schedule(delay) {
+  clearTimeout(pollTimer);
+  pollTimer = null;
+  if (document.hidden) { nextAt = null; updateRetry(); return; }
+  nextAt = Date.now() + delay;
+  pollTimer = setTimeout(() => poll(false), delay);
+  updateRetry();
+}
+
+function retryDelay() { return snap ? REFRESH_MS : FIRST_RETRY_MS; }
+
+// Show new data. render() is transactional, so when it throws the page still shows whatever it
+// showed before and the failure is reported as a banner.
+function applyData(data) {
+  const prev = snap;
+  snap = data;
+  try {
+    render();
+  } catch (err) {
+    console.error(err);
+    snap = prev;
+    const failure = new FetchFailure('render');
+    failure.schema = data.schema;
+    throw failure;
+  }
+  pending = null;
+  updatePauseNote();
+  if (query) loadEntries();
+}
+
+async function poll(force) {
+  if (inflight) return;
+  if (document.hidden && !force && snap) { clearTimeout(pollTimer); pollTimer = null; nextAt = null; return; }
+  clearTimeout(pollTimer);
+  pollTimer = null;
+  inflight = true;
+  lastAttempt = Date.now();
+  updateRetry();
+  try {
+    const data = await fetchSnapshot();
+    const gen = ts(data.generated_at);
+    feedGen = gen !== null && !isNaN(gen) ? gen : null;
+    if (!snap || !holdReason(paused, readerBusy(), pending ? Date.now() - heldSince : 0)) applyData(data);
+    else { if (!pending) heldSince = Date.now(); pending = data; updatePauseNote(); }
+    shownFailure = null;
+    lastFetchOk = true;
+    lastFailure = null;
+  } catch (err) {
+    lastFetchOk = false;
+    lastFailure = err instanceof FetchFailure ? err : new FetchFailure('network');
+    if (snap) renderBanners(); else renderLoadError(lastFailure);
+  } finally {
+    inflight = false;
+    schedule(lastFetchOk === false ? retryDelay() : REFRESH_MS);
+  }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    clearTimeout(pollTimer);
+    pollTimer = null;
+    nextAt = null;
+    updateRetry();
+    return;
+  }
+  if (inflight) return;
+  const elapsed = Date.now() - lastAttempt;
+  if (elapsed >= REFRESH_MS) poll(false);
+  else schedule(Math.max(0, (lastFetchOk === false ? retryDelay() : REFRESH_MS) - elapsed));
+});
+
+// Theme toggle: auto (follow the OS), light, dark.
+const themeBtn = document.getElementById('theme');
+function applyTheme(t) {
+  if (t === 'auto') document.documentElement.removeAttribute('data-theme');
+  else document.documentElement.setAttribute('data-theme', t);
+  themeBtn.textContent = 'Theme: ' + t;
+  shownFavicon = null;   // the tab icon's colours come from the theme
+  refreshChartTheme();
+  if (shownSignalKey !== null) refreshSignal();
+}
+let theme = localStorage.getItem('theme') || 'auto';
+applyTheme(theme);
+themeBtn.addEventListener('click', () => {
+  theme = { auto: 'light', light: 'dark', dark: 'auto' }[theme];
+  localStorage.setItem('theme', theme);
+  applyTheme(theme);
+});
+
+document.getElementById('footer-meta').textContent = 'Data from ' + DATA_HOST;
+renderHelpLinks();
+renderSkeleton();
+poll(true);
+setInterval(tick, 1000);
+</script>
+<!-- The charts: Chart.js 4.6.3 (MIT), pinned and protected by Subresource Integrity. Async, and after the
+     page script, so it never delays the first render. Nothing is drawn from it until it has loaded. -->
+<script id="chartjs" src="https://cdn.jsdelivr.net/npm/chart.js@4.6.3/dist/chart.umd.min.js" integrity="sha384-15+MaZPOQzB6LgzespevqKOM2SRE6r5627BhWsFOtm0OQQS0adbw35Gsmt3mxPVE" crossorigin="anonymous" referrerpolicy="no-referrer" async></script>
+</body>
+</html>

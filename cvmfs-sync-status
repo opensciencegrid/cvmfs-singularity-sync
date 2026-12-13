@@ -1,0 +1,518 @@
+#!/usr/bin/env python3
+"""
+Read-only status for cvmfs-singularity-sync.
+
+  cvmfs-sync-status                 human-readable summary (default: show)
+  cvmfs-sync-status recent [--all]  recently processed images
+  cvmfs-sync-status runs            recent runs
+  cvmfs-sync-status image NAME      history of one image
+  cvmfs-sync-status json            print the status.json snapshot
+  cvmfs-sync-status export          write status.json and entries.json and push them to S3
+
+Every subcommand except `export` (which prunes old rows once a day) opens the
+database read-only.  See docs/status-interface-design.md.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import calendar
+import gzip
+import sys
+import tempfile
+import time
+
+import sync_status
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_DASHBOARD = os.path.join(HERE, 'status', 'index.html')
+PRUNE_INTERVAL = 86400
+ENTRIES_FILE = 'entries.json'
+
+OUTCOME_LABELS = {
+    'built': 'built',
+    'relinked': 'linked',
+    'unchanged': 'unchanged',
+    'failed': 'FAILED',
+    'expand_failed': 'TAGS FAILED',
+    'verified': 'verified',
+    'aborted': 'aborted',
+}
+
+
+# ---------------------------------------------------------------------------
+# Formatting
+# ---------------------------------------------------------------------------
+
+def fmt_duration(seconds):
+    if seconds is None:
+        return '-'
+    if seconds < 10:
+        return '%.1fs' % seconds
+    seconds = int(round(seconds))
+    if seconds < 60:
+        return '%ds' % seconds
+    minutes, seconds = divmod(seconds, 60)
+    if minutes < 60:
+        return '%dm %02ds' % (minutes, seconds)
+    hours, minutes = divmod(minutes, 60)
+    if hours < 48:
+        return '%dh %02dm' % (hours, minutes)
+    days, hours = divmod(hours, 24)
+    return '%dd %dh' % (days, hours)
+
+
+def fmt_bytes(n):
+    if not n:
+        return '-'
+    for unit in ('B', 'KB', 'MB', 'GB', 'TB'):
+        if n < 1000 or unit == 'TB':
+            return ('%.0f %s' if unit == 'B' else '%.1f %s') % (n, unit)
+        n /= 1000.0
+
+
+def parse_iso(value):
+    if not value:
+        return None
+    return calendar.timegm(time.strptime(value, '%Y-%m-%dT%H:%M:%SZ'))
+
+
+def ago(value, now):
+    ts = parse_iso(value)
+    return None if ts is None else now - ts
+
+
+def local_time(value):
+    ts = parse_iso(value)
+    return '-' if ts is None else time.strftime('%m-%d %H:%M', time.localtime(ts))
+
+
+def img(name):
+    return sync_status.short_image(name)
+
+
+# ---------------------------------------------------------------------------
+# Subcommands
+# ---------------------------------------------------------------------------
+
+def open_db(path):
+    if not os.path.exists(path):
+        sys.exit("No status database at %s yet (is the sync running with --status-db?)" % path)
+    return sync_status.connect(path, readonly=True)
+
+
+def snapshot_from(args, entries=False):
+    """The status.json document; with entries=True also the entries.json document, as a pair."""
+    conn = open_db(args.db)
+    try:
+        now = time.time()  # one clock reading, so both files carry the same generated_at
+        snap = sync_status.build_snapshot(conn, now=now, timer_interval=args.timer_interval,
+                                          check_liveness=not args.no_liveness,
+                                          repository=args.repository)
+        if not entries:
+            return snap
+        try:
+            lookup = sync_status.build_entries(conn, now=now, repository=args.repository)
+        except Exception as exc:
+            print("Could not build entries.json (status.json is still exported): %s"
+                  % sync_status.sanitize_error(exc), file=sys.stderr)
+            lookup = None
+        return snap, lookup
+    finally:
+        conn.close()
+
+
+def cmd_show(args):
+    snap = snapshot_from(args)
+    now = time.time()
+    sync = snap['sync']
+    state = sync['state']
+    out = []
+
+    if state == 'unknown':
+        print("No runs recorded yet.")
+        return 0
+
+    headline = 'cvmfs-singularity-sync   %s' % state.upper()
+    if state in ('running', 'cleanup'):
+        headline += '   run #%d, started %s ago' % (sync['run_id'],
+                                                   fmt_duration(ago(sync['run_started_at'], now)))
+        if sync.get('possibly_stuck'):
+            headline += '   (POSSIBLY STUCK)'
+        out.append(headline)
+        p = sync['progress']
+        out.append('  entry %d/%d   checked %d: %d built, %d linked, %d unchanged, %d failed'
+                   % (p['entry'], p['entries_total'], p['checked'], p['built'],
+                      p['relinked'], p['unchanged'], p['failed']))
+        if sync.get('eta_s') is not None:
+            out.append('  ETA ~%s (based on run #%d, excluding new builds)'
+                       % (fmt_duration(sync['eta_s']), sync['eta_basis_run_id']))
+    else:
+        last = sync.get('last_run', {})
+        out.append(headline)
+        out.append('  last run #%s %s, %s, finished %s ago'
+                   % (last.get('run_id'), last.get('state'), fmt_duration(last.get('duration_s')),
+                      fmt_duration(ago(last.get('finished_at'), now))))
+        if sync.get('interrupted_reason'):
+            out.append('  run #%s was interrupted: %s' % (sync['run_id'], sync['interrupted_reason']))
+        if sync.get('next_run_at'):
+            wait = -ago(sync['next_run_at'], now)
+            out.append('  next run expected %s' % ('in ~' + fmt_duration(wait) if wait > 0 else 'any moment'))
+    out.append('')
+
+    cur = snap.get('current')
+    if cur:
+        if cur.get('activity') == 'cleanup':
+            out.append('Current  removing unlisted images, running %s'
+                       % fmt_duration(ago(cur.get('started_at'), now)))
+        elif cur.get('image'):
+            where = ''
+            if cur.get('tag_count'):
+                where = '   (tag %s/%d of %s)' % (cur.get('tag_index', '?'), cur['tag_count'], cur['entry'])
+            out.append('Current  %s%s' % (img(cur['image']), where))
+            phase = cur.get('phase') or 'between steps'
+            line = '         phase %s' % phase
+            if cur.get('phase_started_at'):
+                line += ', running %s' % fmt_duration(ago(cur['phase_started_at'], now))
+            line += '   image total %s' % fmt_duration(ago(cur['started_at'], now))
+            if cur.get('attempt', 1) > 1:
+                line += '   attempt %d/%d' % (cur['attempt'], cur['max_attempts'])
+            out.append(line)
+            prev = cur.get('previous_build')
+            if prev:
+                out.append('         last build of this %s took %s'
+                           % (prev['basis'], fmt_duration(prev['build_s'])))
+        else:
+            out.append('Current  %s (listing tags)' % cur.get('entry'))
+        out.append('')
+
+    if snap['next']:
+        out.append('Next')
+        for item in snap['next'][:7]:
+            if item['kind'] == 'tag':
+                out.append('  %s' % img(item['image']))
+            elif item['kind'] == 'more_tags':
+                out.append('  ... and %d more tags of %s' % (item['count'], item['entry']))
+            elif item['kind'] == 'wildcard':
+                count = item.get('last_tag_count')
+                out.append('  %s%s' % (item['entry'], '   (%d tags last run)' % count if count is not None else ''))
+            else:
+                out.append('  %s' % item['entry'])
+        out.append('')
+
+    if snap['recent_changes']:
+        out.append('Recent changes')
+        for r in snap['recent_changes'][:8]:
+            out.append('  %s  %-9s %-60s %9s' % (local_time(r['finished_at']), OUTCOME_LABELS[r['outcome']],
+                                                 img(r['image']), fmt_duration(r['duration_s'])))
+        out.append('')
+
+    if snap['failing']:
+        out.append('Failing (%d)' % len(snap['failing']))
+        for f in snap['failing'][:8]:
+            out.append('  %-60s %3dx  %s' % (img(f['image']), f['consecutive_failures'], f.get('last_error') or ''))
+        out.append('')
+
+    w = snap['stats'].get('windows', {}).get('24h')
+    if w:
+        out.append('Last 24h  %d runs (median %s)   %d builds (p50 %s, p90 %s)   %d images failing'
+                   % (w['runs'], fmt_duration(w['run_duration_s']['p50']), w['built'],
+                      fmt_duration(w['build_s']['p50']), fmt_duration(w['build_s']['p90']),
+                      w['failing_images']))
+    print('\n'.join(out))
+    return 0
+
+
+def cmd_json(args):
+    json.dump(snapshot_from(args), sys.stdout, indent=2)
+    print()
+    return 0
+
+
+def cmd_recent(args):
+    conn = open_db(args.db)
+    where = "finished_at IS NOT NULL"
+    if not args.all:
+        where += " AND outcome IN ('built', 'relinked', 'failed', 'expand_failed')"
+    rows = conn.execute("SELECT * FROM image_runs WHERE %s ORDER BY finished_at DESC, id DESC LIMIT ?"
+                        % where, (args.n,)).fetchall()
+    conn.close()
+    for r in rows:
+        print('%s  %-11s %-60s %9s  %s' % (
+            time.strftime('%m-%d %H:%M', time.localtime(r['finished_at'])),
+            OUTCOME_LABELS.get(r['outcome'], r['outcome']), img(r['image']),
+            fmt_duration(r['finished_at'] - r['started_at']), r['error'] or ''))
+    return 0
+
+
+def cmd_runs(args):
+    snap = snapshot_from(args)
+    print('%-7s %-10s %-12s %10s %8s %6s %7s %7s' % ('run', 'state', 'started', 'duration',
+                                                    'checked', 'built', 'linked', 'failed'))
+    for r in snap['runs'][:args.n]:
+        print('%-7s %-10s %-12s %10s %8s %6s %7s %7s' % (
+            '#%d' % r['run_id'], r['state'], local_time(r['started_at']), fmt_duration(r['duration_s']),
+            r['checked'], r['built'], r['relinked'], r['failed']))
+    return 0
+
+
+def cmd_image(args):
+    conn = open_db(args.db)
+    name = args.name if args.name.count('/') >= 2 and '.' in args.name.split('/')[0] \
+        else sync_status.normalize_image(args.name)
+    rows = conn.execute("SELECT * FROM image_runs WHERE image = ? ORDER BY started_at DESC LIMIT ?",
+                        (name, args.n)).fetchall()
+    conn.close()
+    if not rows:
+        print("No history for %s" % name)
+        return 1
+    print(name)
+    for r in rows:
+        end = r['finished_at']
+        print('  %s  run #%-6d %-11s total %-9s build %-9s publish %-9s %s' % (
+            time.strftime('%m-%d %H:%M', time.localtime(r['started_at'])), r['run_id'],
+            OUTCOME_LABELS.get(r['outcome'], r['outcome'] or 'running'),
+            fmt_duration(end - r['started_at']) if end else '-', fmt_duration(r['build_s']),
+            fmt_duration(r['publish_s']), r['error'] or ''))
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Export: status.json to a local directory and S3
+# ---------------------------------------------------------------------------
+
+def write_atomic(path, data):
+    directory = os.path.dirname(path)
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix='.tmp-')
+    try:
+        with os.fdopen(fd, 'wb') as fp:
+            fp.write(data)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def s3_client(endpoint=None, region=None):
+    try:
+        import boto3
+        from botocore.config import Config
+    except ImportError:
+        sys.exit("S3 upload needs boto3 (pip install boto3)")
+    try:
+        # boto3 >= 1.36 adds CRC32 checksums by default, which some
+        # S3-compatible stores (older Ceph RGW, etc.) reject.
+        config = Config(request_checksum_calculation='when_required',
+                        response_checksum_validation='when_required',
+                        retries={'max_attempts': 3, 'mode': 'standard'},
+                        connect_timeout=10, read_timeout=30)
+    except TypeError:
+        config = Config(retries={'max_attempts': 3}, connect_timeout=10, read_timeout=30)
+    return boto3.client('s3', endpoint_url=endpoint or None, region_name=region or None, config=config)
+
+
+def s3_put(client, bucket, key, body, content_type, cache_control, acl=None, content_encoding=None):
+    extra = {}
+    if acl:
+        extra['ACL'] = acl
+    if content_encoding:
+        extra['ContentEncoding'] = content_encoding
+    client.put_object(Bucket=bucket, Key=key, Body=body, ContentType=content_type,
+                      CacheControl=cache_control, **extra)
+
+
+def cmd_export(args):
+    # Check the settings first, so a bad value changes nothing.
+    try:
+        use_gzip = resolve_bool(args.gzip, 'STATUS_S3_GZIP', True)
+        upload_dashboard = resolve_bool(args.upload_dashboard, 'STATUS_S3_UPLOAD_DASHBOARD', True)
+    except ValueError as exc:
+        print("cvmfs-sync-status export: error: %s" % exc, file=sys.stderr)
+        return 2
+    os.makedirs(args.out, exist_ok=True)
+    snap, lookup = snapshot_from(args, entries=True)
+    rc = 0
+    entries_bytes = None
+    if lookup is not None:
+        entries_bytes = (json.dumps(lookup, separators=(',', ':')) + '\n').encode('utf-8')
+        # status.json only points at entries.json when the file was written.
+        snap['entries_url'] = ENTRIES_FILE
+        write_atomic(os.path.join(args.out, ENTRIES_FILE), entries_bytes)
+    else:
+        rc = 1
+        try:
+            os.unlink(os.path.join(args.out, ENTRIES_FILE))
+        except FileNotFoundError:
+            pass
+    status_bytes = (json.dumps(snap, separators=(',', ':')) + '\n').encode('utf-8')
+    write_atomic(os.path.join(args.out, 'status.json'), status_bytes)
+
+    dashboard = None
+    if args.dashboard and os.path.exists(args.dashboard):
+        with open(args.dashboard, 'rb') as fp:
+            dashboard = fp.read()
+        local_index = os.path.join(args.out, 'index.html')
+        if not os.path.exists(local_index) or open(local_index, 'rb').read() != dashboard:
+            write_atomic(local_index, dashboard)
+
+    if not upload_dashboard:
+        # Forget the upload record, so that switching dashboard uploads back on
+        # always publishes index.html again, even if it was removed from the bucket.
+        try:
+            os.unlink(os.path.join(args.out, '.index.html.uploaded'))
+        except FileNotFoundError:
+            pass
+
+    if args.s3_bucket:
+        prefix = args.s3_prefix.strip('/')
+        prefix = prefix + '/' if prefix else ''
+        client = s3_client(args.s3_endpoint, args.s3_region)
+        try:
+            def put_json(name, body):
+                if use_gzip:
+                    # mtime=0 keeps the bytes identical for identical content.
+                    s3_put(client, args.s3_bucket, prefix + name, gzip.compress(body, mtime=0),
+                           'application/json; charset=utf-8', 'no-cache, max-age=0', args.s3_acl,
+                           content_encoding='gzip')
+                else:
+                    s3_put(client, args.s3_bucket, prefix + name, body,
+                           'application/json; charset=utf-8', 'no-cache, max-age=0', args.s3_acl)
+
+            # entries.json first, so that a page that sees entries_url in status.json finds the file.
+            # If it fails, status.json is still uploaded (the previous entries.json may still be in
+            # the bucket, and the page copes with a missing one) and the command exits 1.
+            if entries_bytes is not None:
+                try:
+                    put_json(ENTRIES_FILE, entries_bytes)
+                except Exception as exc:
+                    print("S3 upload of %s to bucket %s failed (status.json is still uploaded): %s"
+                          % (ENTRIES_FILE, args.s3_bucket, sync_status.sanitize_error(exc)),
+                          file=sys.stderr)
+                    rc = 1
+            put_json('status.json', status_bytes)
+            if dashboard is not None and upload_dashboard:
+                # Re-upload the dashboard only when it changes.
+                marker = os.path.join(args.out, '.index.html.uploaded')
+                digest = hashlib.sha256(dashboard + (args.s3_bucket + prefix).encode()).hexdigest()
+                previous = open(marker).read().strip() if os.path.exists(marker) else None
+                if digest != previous:
+                    s3_put(client, args.s3_bucket, prefix + 'index.html', dashboard,
+                           'text/html; charset=utf-8', 'max-age=300', args.s3_acl)
+                    write_atomic(marker, digest.encode())
+        except Exception as exc:
+            print("S3 upload to bucket %s failed: %s" % (args.s3_bucket, sync_status.sanitize_error(exc)),
+                  file=sys.stderr)
+            rc = 1
+
+    if args.prune:
+        marker = os.path.join(args.out, '.last-prune')
+        last = os.path.getmtime(marker) if os.path.exists(marker) else 0
+        if time.time() - last > PRUNE_INTERVAL:
+            conn = sync_status.connect(args.db)
+            try:
+                deleted = sync_status.prune(conn)
+                print("Pruned status database: %s" % deleted)
+            finally:
+                conn.close()
+            write_atomic(marker, str(time.time()).encode())
+    return rc
+
+
+# ---------------------------------------------------------------------------
+
+BOOL_TRUE = ('1', 'true', 'yes', 'on')
+BOOL_FALSE = ('0', 'false', 'no', 'off')
+
+
+def resolve_bool(value, name, default):
+    """An explicit command-line value wins; otherwise read the environment variable.
+
+    Unset or empty gives the default; an unknown value raises ValueError naming the variable.
+    """
+    if value is not None:
+        return value
+    raw = os.environ.get(name)
+    text = (raw or '').strip().lower()
+    if not text:
+        return default
+    if text in BOOL_TRUE:
+        return True
+    if text in BOOL_FALSE:
+        return False
+    raise ValueError("invalid value %r for environment variable %s (use one of 1/0, true/false, yes/no, on/off)"
+                     % (raw, name))
+
+
+def main(argv=None):
+    env = os.environ.get
+    parser = argparse.ArgumentParser(description="Read-only status for cvmfs-singularity-sync")
+    parser.add_argument('--db', default=sync_status.DEFAULT_DB,
+                        help="status database (default: %(default)s, or $CVMFS_SYNC_STATUS_DB)")
+    parser.add_argument('--timer-interval', type=int, default=int(env('STATUS_TIMER_INTERVAL', 900)),
+                        help="seconds between sync runs, for 'next run' estimates (default: %(default)s)")
+    parser.add_argument('--repository', default=env('STATUS_REPOSITORY', 'singularity.opensciencegrid.org'),
+                        help="CVMFS repository name shown on the dashboard")
+    parser.add_argument('--no-liveness', action='store_true',
+                        help="don't check whether a running sync's process is still alive")
+    sub = parser.add_subparsers(dest='command')
+
+    sub.add_parser('show', help="human-readable summary (default)")
+    sub.add_parser('json', help="print the status.json snapshot")
+
+    p = sub.add_parser('recent', help="recently processed images (changes and failures by default)")
+    p.add_argument('--all', action='store_true', help="include unchanged images")
+    p.add_argument('-n', type=int, default=25)
+
+    p = sub.add_parser('runs', help="recent runs")
+    p.add_argument('-n', type=int, default=15)
+
+    p = sub.add_parser('image', help="history of one image, e.g. 'ubuntu:latest' or 'ghcr.io/org/img:tag'")
+    p.add_argument('name')
+    p.add_argument('-n', type=int, default=20)
+
+    p = sub.add_parser('export', help="write status.json, entries.json (and the dashboard) to a directory and S3")
+    p.add_argument('--out', default=env('STATUS_OUT', '/var/lib/cvmfs-singularity-sync/public'),
+                   help="local output directory (default: %(default)s)")
+    p.add_argument('--dashboard', default=DEFAULT_DASHBOARD,
+                   help="dashboard HTML to publish next to status.json (default: %(default)s)")
+    p.add_argument('--s3-bucket', default=env('STATUS_S3_BUCKET'),
+                   help="S3 bucket to upload to ($STATUS_S3_BUCKET); omit to only write locally")
+    p.add_argument('--s3-prefix', default=env('STATUS_S3_PREFIX', ''),
+                   help="key prefix inside the bucket ($STATUS_S3_PREFIX)")
+    p.add_argument('--s3-endpoint', default=env('STATUS_S3_ENDPOINT'),
+                   help="endpoint URL for S3-compatible stores ($STATUS_S3_ENDPOINT)")
+    p.add_argument('--s3-region', default=env('STATUS_S3_REGION'),
+                   help="S3 region ($STATUS_S3_REGION)")
+    p.add_argument('--s3-acl', default=env('STATUS_S3_ACL'),
+                   help="canned ACL such as public-read, if the bucket uses ACLs ($STATUS_S3_ACL)")
+    p.add_argument('--gzip', dest='gzip', action='store_true',
+                   help="upload status.json and entries.json gzip-compressed with Content-Encoding: gzip "
+                        "(default; $STATUS_S3_GZIP=0 turns it off); the local files always stay plain")
+    p.add_argument('--no-gzip', dest='gzip', action='store_false',
+                   help="upload status.json and entries.json uncompressed")
+    p.set_defaults(gzip=None)
+    p.add_argument('--upload-dashboard', dest='upload_dashboard', action='store_true',
+                   help="upload index.html to S3 when it changes (default)")
+    p.add_argument('--no-dashboard-upload', dest='upload_dashboard', action='store_false',
+                   help="never upload index.html to S3, for when the page is served from GitHub Pages "
+                        "(env STATUS_S3_UPLOAD_DASHBOARD=0); the bucket then needs the CORS rule in "
+                        "status-s3-cors.json")
+    p.set_defaults(upload_dashboard=None)
+    p.add_argument('--no-prune', dest='prune', action='store_false',
+                   help="skip the daily pruning of old rows")
+
+    args = parser.parse_args(argv)
+    command = args.command or 'show'
+    handler = {'show': cmd_show, 'json': cmd_json, 'recent': cmd_recent, 'runs': cmd_runs,
+               'image': cmd_image, 'export': cmd_export}[command]
+    try:
+        return handler(args)
+    except BrokenPipeError:
+        return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -45,8 +45,11 @@ import cleanup
 import sqlitedict
 import glob
 import time
+import sync_status
 
 DOCKER_CREDS = dict()
+# Progress recorder for cvmfs-sync-status; a no-op unless --status-db is given.
+STATUS = sync_status.NullRecorder()
 
 def main():
     parser = argparse.ArgumentParser(description="Bootstrap Docker images for Singularity containers deployed to CVMFS")
@@ -119,6 +122,14 @@ def main():
                         type=str,
                         default=None)
 
+    # Status database for cvmfs-sync-status and the status dashboard
+    parser.add_argument("--status-db",
+                        dest='status_db',
+                        help="SQLite database to record sync progress in (read by cvmfs-sync-status). "
+                             "Recording is best effort and never affects the sync.",
+                        type=str,
+                        default=None)
+
     try:
         args = parser.parse_args()
     except:
@@ -129,6 +140,10 @@ def main():
         global DOCKER_CREDS
         DOCKER_CREDS = json.load(args.docker_creds)
         args.docker_creds.close()
+
+    if args.status_db:
+        global STATUS
+        STATUS = sync_status.StatusRecorder(args.status_db)
 
     manifest_cache = sqlitedict.SqliteDict(args.sqlite_cache, tablename='manifests', autocommit=True)
 
@@ -163,10 +178,16 @@ def main():
         else:
             if args.filelist_path:
                 fp = open(args.filelist_path, "r").read().split('\n')
+        entries = []
         for image in fp:
             image = image.strip()
             if image.startswith("#") or not image:
                 continue
+            entries.append(image)
+        STATUS.start_run(args.filelist or args.filelist_path, entries, dry_run=args.dryrun)
+
+        for entry_idx, image in enumerate(entries):
+            STATUS.entry(entry_idx)
             registry, namespace, repo_name, repo_tag = parse_image(image)
             print("Working on image: {}".format(image))
 
@@ -174,6 +195,7 @@ def main():
                 try:
                     tag_names = get_tags(namespace, repo_name, registry=registry, auth=doauth)
                 except Exception as ex:
+                    STATUS.expand_failed('%s/%s/%s:%s' % (registry, namespace, repo_name, repo_tag), ex)
                     image = '%s/%s/%s' % (registry, namespace, repo_name)
                     print("Failed to get tags for image: {}".format(image))
                     traceback.print_exc()
@@ -188,20 +210,26 @@ def main():
                         currentImages.append('%s/%s/%s:%s' % (registry, namespace, repo_name, repo_tag))
 
                     continue
+                glob_image = '%s/%s/%s:%s' % (registry, namespace, repo_name, repo_tag)
                 repo_tag = fnmatch.filter(tag_names, repo_tag)
+                STATUS.expanded(glob_image, repo_tag)
             else:
                 repo_tag = [repo_tag]
 
             for tag in repo_tag:
                 image = '%s/%s/%s:%s' % (registry, namespace, repo_name, tag)
                 currentImages.append(image)
+                STATUS.image_start(image)
+                last_error = None
                 retval = 1
                 tries = 3
                 for i in range(tries):
+                    STATUS.attempt(i + 1)
                     if not args.dryrun:
                         try:
                             retval = publish_image(image, singularity_rootfs, registry, doauth, manifest_cache, build_dir=args.build_dir)
                         except Exception as ex:
+                            last_error = ex
                	            if i < tries -1:
                                 print("Failed to publish image: {}".format(image))
                                 traceback.print_exc()
@@ -213,6 +241,7 @@ def main():
                         try:
                             retval = verify_image(image, registry, doauth, manifest_cache)
                         except Exception as ex:
+                            last_error = ex
                             if i < tries -1:
                                 print("Failed to verify image: {}".format(image))
                                 traceback.print_exc()
@@ -221,6 +250,7 @@ def main():
                             else:
                                 print("Tried {} times ".format(tries) + "for image {}".format(image))
                     break
+                STATUS.image_end(retval, last_error)
                 if retval:
                     final_retval = retval
                     failed_images.append("{}".format(image))
@@ -229,6 +259,7 @@ def main():
             print("Failed images:")
             print(*failed_images, sep = "\n")
         if not args.dryrun:
+            STATUS.run_phase('cleanup')
             print("Cleaning up unlinked images")
             start_txn(singularity_rootfs)
             cleanup.remove_unlisted_images(currentImages, singularity_rootfs)
@@ -285,8 +316,10 @@ def publish_txn(image=None):
     global _in_txn
     if _in_txn:
         _in_txn = False
+        STATUS.phase('publish')
         start = time.monotonic()
         retval = os.system("cvmfs_server publish singularity.opensciencegrid.org")
+        STATUS.phase_done()
         print("cvmfs_server publish image=%s seconds=%.1f rc=%d" % (image, time.monotonic() - start, retval))
         return retval
     return 0
@@ -312,6 +345,7 @@ def make_final_symlink(image_dir, singularity_rootfs, namespace, repo_name, repo
         link_value = os.readlink(final_path)
         if link_value == image_dir:
             print("Image is already latest revision.")
+            STATUS.note('unchanged')
             return 0
         # Otherwise, clear the symlink; we will recreate.  Since CVMFS is transactional,
         # we don't care that an unlink / symlink is not atomic.
@@ -323,6 +357,7 @@ def make_final_symlink(image_dir, singularity_rootfs, namespace, repo_name, repo
     if retval:
         return retval
     os.symlink(image_dir, final_path)
+    STATUS.note('relinked')
     return 0
 
 
@@ -398,8 +433,10 @@ def publish_image(image, singularity_rootfs, registry, doauth, manifest_cache, b
     if "://" not in registry:
         registry = "https://%s" % registry
     auth = DOCKER_CREDS.get(registry, {})
+    STATUS.phase('manifest')
     hub = dockerhub.DockerHub(url=registry, namespace=namespace, repo=repo_name, **auth)
     manifest, digest = get_manifest(hub, namespace, repo_name, repo_tag, manifest_cache)
+    STATUS.phase_done()
 
     # Calculate a unique hash across all layers.  We'll use that as the identifier
     # for the final image.
@@ -418,6 +455,7 @@ def publish_image(image, singularity_rootfs, registry, doauth, manifest_cache, b
     else:
         # Use the Docker-Content-Digest to identify the image
         image_hash = digest
+    STATUS.info(image_hash=image_hash, compressed_bytes=sync_status.manifest_size(manifest))
 
     # The image is staged to $ROOTFS/.images/$HASH
     # Docker-Content-Digest uses format 'sha256:dead...beef'
@@ -475,6 +513,7 @@ def publish_image(image, singularity_rootfs, registry, doauth, manifest_cache, b
         build_target = image_dir
 
     print("Calling singularity to build sandbox from image")
+    STATUS.phase('build')
     start = time.monotonic()
     try:
         proc = subprocess.run(
@@ -485,6 +524,7 @@ def publish_image(image, singularity_rootfs, registry, doauth, manifest_cache, b
              '--sandbox',
              build_target, 'docker://' + image],
             env=singularity_env)
+        STATUS.phase_done()
         print("singularity build image=%s seconds=%.1f rc=%d" % (image, time.monotonic() - start, proc.returncode))
         proc.check_returncode()
     except BaseException:
@@ -506,8 +546,10 @@ def publish_image(image, singularity_rootfs, registry, doauth, manifest_cache, b
     # image directory inside CVMFS.
     if build_dir:
         print("Moving image from build dir %s to %s" % (build_target, image_dir))
+        STATUS.phase('move')
         try:
             shutil.move(build_target, image_dir)
+            STATUS.phase_done()
         except Exception as ex:
             # If move fails, exit here (and avoid later image processing from committing a partial copy).
             # This leaves the transaction open for next run to abort on start.
@@ -515,6 +557,7 @@ def publish_image(image, singularity_rootfs, registry, doauth, manifest_cache, b
             sys.exit(1)
 
     make_final_symlink(image_dir, singularity_rootfs, namespace, repo_name, repo_tag)
+    STATUS.note('built')
     # Publish CVMFS as necessary.
     return publish_txn(image)
 
@@ -535,6 +578,7 @@ def verify_image(image, registry, doauth, manifest_cache):
     auth = DOCKER_CREDS.get(registry, {})
     hub = dockerhub.DockerHub(url=registry, namespace=namespace, repo=repo_name, **auth)
     retval = 0
+    STATUS.phase('manifest')
     try:
         hub.manifest(namespace, repo_name, repo_tag, head=True)
         print(repo_name + ":" + repo_tag + " manifest found")
@@ -546,5 +590,18 @@ def verify_image(image, registry, doauth, manifest_cache):
         raise
     return retval
 
+def run():
+    """Run main() and always close out the status record.
+
+    rc stays None if main() raises (including the sys.exit() on a failed
+    move), which records the run as ended in error.
+    """
+    rc = None
+    try:
+        rc = main()
+        return rc
+    finally:
+        STATUS.finish_run(rc)
+
 if __name__ == '__main__':
-    sys.exit(main())
+    sys.exit(run())
