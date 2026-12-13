@@ -9,6 +9,7 @@ needs boto3 and moto.  Each is skipped when its dependencies are missing.
 """
 
 import contextlib
+import gzip
 import importlib.machinery
 import importlib.util
 import io
@@ -591,9 +592,10 @@ class CliTest(Base):
                                  '--no-prune')
             self.assertEqual(rc, 0)
             obj = s3.get_object(Bucket='status', Key='sync/status.json')
-            self.assertEqual(obj['ContentType'], 'application/json')
+            self.assertEqual(obj['ContentType'], 'application/json; charset=utf-8')
             self.assertEqual(obj['CacheControl'], 'no-cache, max-age=0')
-            self.assertEqual(json.loads(obj['Body'].read())['schema'], sync_status.SNAPSHOT_SCHEMA)
+            self.assertEqual(obj['ContentEncoding'], 'gzip')
+            self.assertEqual(json.loads(gzip.decompress(obj['Body'].read()))['schema'], sync_status.SNAPSHOT_SCHEMA)
             index = s3.get_object(Bucket='status', Key='sync/index.html')
             self.assertTrue(index['ContentType'].startswith('text/html'))
 
@@ -618,6 +620,90 @@ class CliTest(Base):
         self.assertEqual(rc, 1)
         self.assertIn('S3 upload', err.getvalue())
         self.assertTrue(os.path.exists(os.path.join(out, 'status.json')))  # local copy still written
+
+    def s3_export(self, *args, extra_env=None):
+        """Run export against a mock bucket; returns (rc, s3 client, local status.json bytes, stderr)."""
+        import boto3
+        from moto import mock_aws
+        self.first_run()
+        out = os.path.join(self.tmp, 'public')
+        env = {'AWS_ACCESS_KEY_ID': 'test', 'AWS_SECRET_ACCESS_KEY': 'test', 'AWS_DEFAULT_REGION': 'us-east-1'}
+        env.update(extra_env or {})
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, env), mock_aws(), contextlib.redirect_stderr(err):
+            s3 = boto3.client('s3', region_name='us-east-1')
+            s3.create_bucket(Bucket='status')
+            rc, _ = self.run_cli('export', '--out', out, '--s3-bucket', 'status', '--no-prune', *args)
+            with open(os.path.join(out, 'status.json'), 'rb') as fp:
+                local = fp.read()
+            keys = [o['Key'] for o in s3.list_objects_v2(Bucket='status').get('Contents', [])]
+            objs = {k: s3.get_object(Bucket='status', Key=k) for k in keys}
+            objs = {k: (o.get('ContentEncoding'), o['Body'].read()) for k, o in objs.items()}
+        return rc, objs, local, err.getvalue()
+
+    def require_s3_libs(self):
+        try:
+            import boto3  # noqa: F401
+            from moto import mock_aws  # noqa: F401
+        except ImportError as exc:
+            self.skipTest('boto3/moto missing: %s' % exc)
+
+    def test_export_gzip_by_default(self):
+        self.require_s3_libs()
+        rc, objs, local, _ = self.s3_export()
+        self.assertEqual(rc, 0)
+        encoding, body = objs['status.json']
+        self.assertEqual(encoding, 'gzip')
+        self.assertEqual(gzip.decompress(body), local)
+        self.assertIn('index.html', objs)
+
+    def test_export_no_gzip(self):
+        self.require_s3_libs()
+        for args, extra in ((('--no-gzip',), None), ((), {'STATUS_S3_GZIP': '0'}),
+                            ((), {'STATUS_S3_GZIP': ' Off '})):
+            with self.subTest(args=args, extra=extra):
+                self.tearDown()
+                self.setUp()
+                rc, objs, local, _ = self.s3_export(*args, extra_env=extra)
+                self.assertEqual(rc, 0)
+                encoding, body = objs['status.json']
+                self.assertIsNone(encoding)
+                self.assertEqual(body, local)
+
+    def test_export_gzip_flag_overrides_env(self):
+        self.require_s3_libs()
+        rc, objs, local, _ = self.s3_export('--gzip', extra_env={'STATUS_S3_GZIP': 'no'})
+        self.assertEqual(objs['status.json'][0], 'gzip')
+
+    def test_export_no_dashboard_upload(self):
+        self.require_s3_libs()
+        for args, extra in ((('--no-dashboard-upload',), None), ((), {'STATUS_S3_UPLOAD_DASHBOARD': 'false'})):
+            with self.subTest(args=args, extra=extra):
+                self.tearDown()
+                self.setUp()
+                rc, objs, local, _ = self.s3_export(*args, extra_env=extra)
+                self.assertEqual(rc, 0)
+                self.assertEqual(sorted(objs), ['status.json'])
+                self.assertTrue(os.path.exists(os.path.join(self.tmp, 'public', 'index.html')))
+                self.assertFalse(os.path.exists(os.path.join(self.tmp, 'public', '.index.html.uploaded')))
+
+    def test_export_bad_boolean_env(self):
+        self.first_run()
+        for name in ('STATUS_S3_GZIP', 'STATUS_S3_UPLOAD_DASHBOARD'):
+            with self.subTest(name=name):
+                err = io.StringIO()
+                with mock.patch.dict(os.environ, {name: 'maybe'}), contextlib.redirect_stderr(err):
+                    with self.assertRaises(SystemExit) as cm:
+                        self.run_cli('export', '--out', os.path.join(self.tmp, 'public'))
+                self.assertEqual(cm.exception.code, 2)
+                self.assertIn(name, err.getvalue())
+                self.assertIn("'maybe'", err.getvalue())
+
+    def test_cors_file(self):
+        with open(os.path.join(ROOT, 'status-s3-cors.json')) as fp:
+            rules = json.load(fp)['CORSRules']
+        self.assertTrue(any('GET' in r['AllowedMethods']
+                            and 'https://opensciencegrid.github.io' in r['AllowedOrigins'] for r in rules))
 
     def test_export_prunes_once_a_day(self):
         self.first_run()

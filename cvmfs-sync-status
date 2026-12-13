@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 import calendar
+import gzip
 import sys
 import tempfile
 import time
@@ -301,10 +302,12 @@ def s3_client(endpoint=None, region=None):
     return boto3.client('s3', endpoint_url=endpoint or None, region_name=region or None, config=config)
 
 
-def s3_put(client, bucket, key, body, content_type, cache_control, acl=None):
+def s3_put(client, bucket, key, body, content_type, cache_control, acl=None, content_encoding=None):
     extra = {}
     if acl:
         extra['ACL'] = acl
+    if content_encoding:
+        extra['ContentEncoding'] = content_encoding
     client.put_object(Bucket=bucket, Key=key, Body=body, ContentType=content_type,
                       CacheControl=cache_control, **extra)
 
@@ -329,9 +332,15 @@ def cmd_export(args):
         prefix = prefix + '/' if prefix else ''
         client = s3_client(args.s3_endpoint, args.s3_region)
         try:
-            s3_put(client, args.s3_bucket, prefix + 'status.json', status_bytes,
-                   'application/json', 'no-cache, max-age=0', args.s3_acl)
-            if dashboard is not None:
+            if args.gzip:
+                # mtime=0 keeps the bytes identical for identical content.
+                s3_put(client, args.s3_bucket, prefix + 'status.json', gzip.compress(status_bytes, mtime=0),
+                       'application/json; charset=utf-8', 'no-cache, max-age=0', args.s3_acl,
+                       content_encoding='gzip')
+            else:
+                s3_put(client, args.s3_bucket, prefix + 'status.json', status_bytes,
+                       'application/json; charset=utf-8', 'no-cache, max-age=0', args.s3_acl)
+            if dashboard is not None and args.upload_dashboard:
                 # Re-upload the dashboard only when it changes.
                 marker = os.path.join(args.out, '.index.html.uploaded')
                 digest = hashlib.sha256(dashboard + (args.s3_bucket + prefix).encode()).hexdigest()
@@ -360,6 +369,24 @@ def cmd_export(args):
 
 
 # ---------------------------------------------------------------------------
+
+BOOL_TRUE = ('1', 'true', 'yes', 'on')
+BOOL_FALSE = ('0', 'false', 'no', 'off')
+
+
+def env_bool(parser, name, default):
+    """Read a boolean environment variable; unset or empty gives the default."""
+    raw = os.environ.get(name)
+    value = (raw or '').strip().lower()
+    if not value:
+        return default
+    if value in BOOL_TRUE:
+        return True
+    if value in BOOL_FALSE:
+        return False
+    parser.error("invalid value %r for environment variable %s (use one of 1/0, true/false, yes/no, on/off)"
+                 % (raw, name))
+
 
 def main(argv=None):
     env = os.environ.get
@@ -403,6 +430,19 @@ def main(argv=None):
                    help="S3 region ($STATUS_S3_REGION)")
     p.add_argument('--s3-acl', default=env('STATUS_S3_ACL'),
                    help="canned ACL such as public-read, if the bucket uses ACLs ($STATUS_S3_ACL)")
+    p.add_argument('--gzip', dest='gzip', action='store_true',
+                   help="upload status.json gzip-compressed with Content-Encoding: gzip (default; "
+                        "$STATUS_S3_GZIP=0 turns it off); the local file always stays plain")
+    p.add_argument('--no-gzip', dest='gzip', action='store_false',
+                   help="upload status.json uncompressed")
+    p.set_defaults(gzip=env_bool(parser, 'STATUS_S3_GZIP', True))
+    p.add_argument('--upload-dashboard', dest='upload_dashboard', action='store_true',
+                   help="upload index.html to S3 when it changes (default)")
+    p.add_argument('--no-dashboard-upload', dest='upload_dashboard', action='store_false',
+                   help="never upload index.html to S3, for when the page is served from GitHub Pages "
+                        "(env STATUS_S3_UPLOAD_DASHBOARD=0); the bucket then needs the CORS rule in "
+                        "status-s3-cors.json")
+    p.set_defaults(upload_dashboard=env_bool(parser, 'STATUS_S3_UPLOAD_DASHBOARD', True))
     p.add_argument('--no-prune', dest='prune', action='store_false',
                    help="skip the daily pruning of old rows")
 
