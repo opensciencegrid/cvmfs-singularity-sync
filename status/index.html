@@ -1199,7 +1199,8 @@ function currentCard(sync, cur) {
         showTotal ? h('div', null,
           h('div', { class: 'secondary-figure' }, live('since', cur.started_at)),
           h('div', { class: 'hero-caption', text: 'on this image in total' })) : null),
-      timeAxis(cur));
+      // timeAxis() is null when there is no axis to draw; append() would show it as "null".
+      timeAxis(cur) || '');
   } else if (sync.state === 'running' && cur && cur.entry) {
     card.append(
       cardHead(2, 'Current list entry'),
