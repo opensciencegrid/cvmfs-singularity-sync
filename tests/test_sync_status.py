@@ -835,6 +835,74 @@ class SyncIntegrationTest(Base):
         self.assertEqual(by_image[HUB + '/org/broken:1.0']['consecutive_failures'], 3)
         self.assertEqual(snap['failing'][-1]['image'], HUB + '/org/broken:1.0')  # never succeeded: last
 
+    def test_multi_platform_size_and_item_count(self):
+        # tool:1.0 and tool:2.0 are the same OCI index: built once, then relinked.
+        index = {'schemaVersion': 2, 'mediaType': 'application/vnd.oci.image.index.v1+json', 'manifests': [
+            {'digest': 'sha256:arm', 'platform': {'os': 'linux', 'architecture': 'arm64'}},
+            {'digest': 'sha256:amd', 'platform': {'os': 'linux', 'architecture': 'amd64'}}]}
+        FakeHub.manifests[HUB + '/org/tool:1.0'] = index
+        FakeHub.manifests[HUB + '/org/tool:2.0'] = index
+        FakeHub.manifests[HUB + '/org/tool:sha256:amd'] = {
+            'schemaVersion': 2, 'layers': [{'digest': 'sha256:l1', 'size': 700}, {'digest': 'sha256:l2', 'size': 77}]}
+        requested = []
+        real_manifest = FakeHub.manifest
+
+        def counting(hub, user, repository, tag, head=False):
+            requested.append((tag, head))
+            return real_manifest(hub, user, repository, tag, head=head)
+
+        def singularity_with_files(cmd, env=None):
+            os.makedirs(os.path.join(cmd[-2], 'etc'))
+            open(os.path.join(cmd[-2], 'etc', 'hostname'), 'w').close()
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with mock.patch.object(FakeHub, 'manifest', counting), \
+                mock.patch.object(self, 'fake_singularity', singularity_with_files):
+            self.run_sync()
+        rows = {r['image']: r for r in self.rows("SELECT * FROM image_runs WHERE run_id = 1")}
+        built, relinked = rows[HUB + '/org/tool:1.0'], rows[HUB + '/org/tool:2.0']
+        self.assertEqual((built['outcome'], relinked['outcome']), ('built', 'relinked'))
+        self.assertEqual(built['compressed_bytes'], 777)
+        self.assertEqual(relinked['compressed_bytes'], 777)
+        # The image is still identified by the index's own digest: its path in CVMFS is unchanged.
+        digest = 'sha256:' + json.dumps(index, sort_keys=True)
+        self.assertEqual(built['image_hash'], digest)
+        self.assertEqual(os.readlink(os.path.join(self.rootfs, 'org', 'tool:1.0')),
+                         os.readlink(os.path.join(self.rootfs, 'org', 'tool:2.0')))
+        # Sandbox entries: the root, etc, etc/hostname and the srv and cvmfs the sync adds.
+        self.assertEqual(built['items_total'], 5)
+        self.assertEqual(built['phases_ran'], 'manifest,build')
+        self.assertEqual(relinked['phases_ran'], 'manifest')
+        self.assertEqual(requested.count(('sha256:amd', False)), 2)
+
+        # Unchanged the second time: no extra request.
+        requested[:] = []
+        with mock.patch.object(FakeHub, 'manifest', counting):
+            self.run_sync()
+        self.assertNotIn(('sha256:amd', False), requested)
+
+    def test_without_status_db_no_extra_work(self):
+        index = {'schemaVersion': 2, 'manifests': [
+            {'digest': 'sha256:amd', 'platform': {'os': 'linux', 'architecture': 'amd64'}}]}
+        FakeHub.manifests[HUB + '/org/tool:1.0'] = index
+        requested = []
+        real_manifest = FakeHub.manifest
+
+        def counting(hub, user, repository, tag, head=False):
+            requested.append(tag)
+            return real_manifest(hub, user, repository, tag, head=head)
+        argv = ['cvmfs-singularity-sync', '--images-file', self.listfile, '--rootfs', self.rootfs, '--no-token']
+        with mock.patch.object(sys, 'argv', argv), \
+                mock.patch.object(self.sync.dockerhub, 'DockerHub', FakeHub), \
+                mock.patch.object(FakeHub, 'manifest', counting), \
+                mock.patch.object(self.sync, 'get_tags', self.fake_get_tags), \
+                mock.patch.object(self.sync.subprocess, 'run', self.fake_singularity), \
+                mock.patch.object(self.sync, 'STATUS', sync_status.NullRecorder()), \
+                mock.patch.object(sync_status, 'count_tree', side_effect=AssertionError('counted')), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.sync.run(), 1)
+        self.assertNotIn('sha256:amd', requested)
+
     def test_without_status_db_nothing_is_written(self):
         argv = ['cvmfs-singularity-sync', '--images-file', self.listfile, '--rootfs', self.rootfs, '--no-token']
         with mock.patch.object(sys, 'argv', argv), \

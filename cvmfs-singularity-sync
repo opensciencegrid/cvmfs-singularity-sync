@@ -48,6 +48,7 @@ import time
 import sync_status
 
 DOCKER_CREDS = dict()
+PUBLISH_COMMAND = ['cvmfs_server', 'publish', 'singularity.opensciencegrid.org']
 # Progress recorder for cvmfs-sync-status; a no-op unless --status-db is given.
 STATUS = sync_status.NullRecorder()
 
@@ -318,7 +319,9 @@ def publish_txn(image=None):
         _in_txn = False
         STATUS.phase('publish')
         start = time.monotonic()
-        retval = os.system("cvmfs_server publish singularity.opensciencegrid.org")
+        # Like os.system(), but the output is followed to report the publish's stages; it is
+        # passed through to stdout unchanged.  Returns the same status os.system() would.
+        retval = sync_status.run_publish(PUBLISH_COMMAND, STATUS)
         STATUS.phase_done()
         print("cvmfs_server publish image=%s seconds=%.1f rc=%d" % (image, time.monotonic() - start, retval))
         return retval
@@ -457,6 +460,20 @@ def publish_image(image, singularity_rootfs, registry, doauth, manifest_cache, b
         image_hash = digest
     STATUS.info(image_hash=image_hash, compressed_bytes=sync_status.manifest_size(manifest))
 
+    def record_platform_size():
+        # A manifest list or OCI index has no layers of its own: for the status page only, sum
+        # the layers of its linux/amd64 manifest (one extra request, best effort).  The image
+        # hash above, and so the path in CVMFS, still comes from the list itself.
+        if not STATUS.enabled or sync_status.manifest_size(manifest) is not None:
+            return
+        try:
+            platform = sync_status.platform_digest(manifest)
+            if platform:
+                size = sync_status.manifest_size(hub.manifest(namespace, repo_name, platform))
+                STATUS.info(compressed_bytes=size)
+        except Exception:
+            pass    # only the status page loses the size; the sync's output stays the same
+
     # The image is staged to $ROOTFS/.images/$HASH
     # Docker-Content-Digest uses format 'sha256:dead...beef'
     # Split it after the hash type       ^^^^^^^^^
@@ -468,12 +485,16 @@ def publish_image(image, singularity_rootfs, registry, doauth, manifest_cache, b
     # If the image has already been staged, simply return.
     if os.path.exists(image_dir):
         make_final_symlink(image_dir, singularity_rootfs, namespace, repo_name, repo_tag)
+        if STATUS.outcome_hint() == 'relinked':
+            record_platform_size()
         return publish_txn(image)
     else:
         print("Image dir, %s, does not exist; triggering CVMFS mount." % image_dir)
         retval = start_txn(singularity_rootfs)
         if os.path.exists(image_dir):   # Same as above
             make_final_symlink(image_dir, singularity_rootfs, namespace, repo_name, repo_tag)
+            if STATUS.outcome_hint() == 'relinked':
+                record_platform_size()
             return publish_txn(image)
         if retval:
             return retval
@@ -512,6 +533,7 @@ def publish_image(image, singularity_rootfs, registry, doauth, manifest_cache, b
     else:
         build_target = image_dir
 
+    record_platform_size()
     print("Calling singularity to build sandbox from image")
     STATUS.phase('build')
     start = time.monotonic()
@@ -541,6 +563,10 @@ def publish_image(image, singularity_rootfs, registry, doauth, manifest_cache, b
         os.makedirs(srv)
     if not os.path.exists(cvmfs):
         os.makedirs(cvmfs)
+
+    # For the status page: about how many items the publish will process (bounded in time,
+    # skipped on any error, and not done at all without --status-db).
+    STATUS.count_items(build_target)
 
     # If we built in an alternative build root, move the result to the final
     # image directory inside CVMFS.

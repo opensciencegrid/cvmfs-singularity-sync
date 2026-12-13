@@ -124,6 +124,25 @@ def snapshot_from(args, entries=False):
         conn.close()
 
 
+def publish_lines(pub, now):
+    """The publish in progress, for `show`: stage, time in it, last output, stages done."""
+    if not pub:
+        return []
+    labels = dict(sync_status.PUBLISH_STAGES)
+    line = '         publishing: %s for %s' % (labels.get(pub['stage'], pub['stage']),
+                                               fmt_duration(ago(pub.get('stage_started_at'), now)))
+    if pub.get('last_output_at'):
+        line += ', last output %s ago' % fmt_duration(ago(pub['last_output_at'], now))
+    lines = [line]
+    if pub['stage'] == 'processing' and pub.get('items_done'):
+        total = pub.get('items_total')
+        lines.append('         about %d%s items processed' % (pub['items_done'], ' of %d' % total if total else ''))
+    if pub.get('stages'):
+        lines.append('         done: ' + ', '.join('%s %s' % (labels.get(s['name'], s['name']), fmt_duration(s['seconds']))
+                                         for s in pub['stages']))
+    return lines
+
+
 def cmd_show(args):
     snap = snapshot_from(args)
     now = time.time()
@@ -167,6 +186,7 @@ def cmd_show(args):
         if cur.get('activity') == 'cleanup':
             out.append('Current  removing unlisted images, running %s'
                        % fmt_duration(ago(cur.get('started_at'), now)))
+            out.extend(publish_lines(cur.get('publish'), now))
         elif cur.get('image'):
             where = ''
             if cur.get('tag_count'):
@@ -179,7 +199,10 @@ def cmd_show(args):
             line += '   image total %s' % fmt_duration(ago(cur['started_at'], now))
             if cur.get('attempt', 1) > 1:
                 line += '   attempt %d/%d' % (cur['attempt'], cur['max_attempts'])
+            if cur.get('path') == 'relink':
+                line += '   (already in CVMFS: updating the link)'
             out.append(line)
+            out.extend(publish_lines(cur.get('publish'), now))
             prev = cur.get('previous_build')
             if prev:
                 out.append('         last build of this %s took %s'

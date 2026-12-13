@@ -72,12 +72,18 @@ rec.expand_failed(glob_image, error)
 rec.image_start(image)
 rec.attempt(n)                            # retry counter (1..3)
 rec.phase(name) / rec.phase_done()        # manifest | build | move | publish
-rec.info(image_hash=..., compressed_bytes=...)
+rec.info(image_hash=..., compressed_bytes=..., items_total=...)
+rec.count_items(sandbox_path)             # items_total from the built sandbox (bounded in time)
 rec.note(outcome)                         # unchanged | relinked | built, set where CVMFS changes
+rec.publish_stage(name)                   # the cvmfs_server publish in progress entered a stage
+rec.publish_progress(items_done, last_output_at)   # throttled: written at most every 5 s
+rec.publish_done()                        # the publish ended: record its last stage
 rec.image_end(retval, error)              # non-zero retval means failed
 rec.run_phase('cleanup')
 rec.finish_run(exit_code)                 # None means it ended abnormally
 ```
+
+The publish methods are called by `sync_status.run_publish()`, not by the sync directly. The publish belongs to the current image, or to the run when there is none (the publish at the end of the cleanup).
 
 The sync holds the recorder in a module global (`STATUS`), the same pattern it uses for `DOCKER_CREDS` and `_in_txn`, so no function signatures changed. Without `--status-db` it is a `NullRecorder` whose methods do nothing; the GitHub Actions dry run is unaffected.
 
@@ -97,11 +103,13 @@ Rules:
 | `publish_image()` | `phase('manifest')` around `get_manifest`; `info()` with the layer hash and compressed size (summed from the manifest, which is already fetched); `phase('build')` around `singularity build`; `phase('move')` around the move from `--build-dir` |
 | `make_final_symlink()` | `note('unchanged')` when the link is already right, `note('relinked')` after creating or replacing it |
 | End of the build path | `note('built')` |
-| `publish_txn()` | `phase('publish')` around `cvmfs_server publish` |
+| After the build | `count_items()` on the sandbox, before the move: about how many items the publish will process |
+| Build or relink of a manifest list or OCI index | `info(compressed_bytes=...)` from the `linux/amd64` manifest: one extra request, only with `--status-db`, never for unchanged images. The image hash, and so the path in CVMFS, still comes from the list's own digest |
+| `publish_txn()` | `phase('publish')` around `cvmfs_server publish`, which runs through `run_publish()` (section 4.7) |
 | Before cleanup | `run_phase('cleanup')` |
 | `run()` wrapper around `main()` | `finish_run(rc)` in a `finally`, so the `sys.exit(1)` after a failed move is recorded as an error |
 
-Existing `print()` output is unchanged.
+Existing `print()` output is unchanged, and so is the output of `cvmfs_server publish` (section 4.7).
 
 ### 4.3 Outcomes and run states
 
@@ -126,6 +134,11 @@ See `SCHEMA` in `sync_status.py`. Tables:
 - `run_entries`: the ordered list for each run, with per-entry start and finish times. The expanded tag list is kept only while the run is active.
 - `image_runs`: one row per tag checked, with phase durations, attempts, outcome and a sanitised error.
 - `entry_first_seen`: when each list entry first appeared and was first available, for "time to publish". Entries present when tracking began are marked as baseline and excluded.
+- `publish_stages` (schema 2): one row per finished stage of a `cvmfs_server publish`, with its image row (NULL for the cleanup publish) and duration. Kept 30 days.
+
+Schema 2 also adds nullable columns (`ADDED_COLUMNS` in `sync_status.py`): on `image_runs`, `outcome_hint` (the `note()` of the current attempt, written as soon as it is known, so a relink can be told from a build while it runs), `phases_ran`, `items_total` and the live publish fields `pub_stage`, `pub_stage_started_at`, `pub_last_output_at`, `pub_items_done`; on `runs`, the same four publish fields for the cleanup publish.
+
+**Migration.** There is no migration framework. Every writer (the sync, and the exporter when it prunes) runs `migrate()` when it connects: it adds the missing columns with `ALTER TABLE ... ADD COLUMN`, guarded by `PRAGMA table_info`, and creates the new table with `CREATE TABLE IF NOT EXISTS`. It is idempotent, and the old code keeps working on the result. If it fails (the database is busy), the connection is still used: the recorder then checks `schema_complete()` and simply does not write the new fields for that run. Readers never assume the new columns or table exist: the exporter may run new code against a database that a still-running older sync is writing, and then the new snapshot fields are omitted.
 
 The database lives at `/var/lib/cvmfs-singularity-sync/status.sqlite` (systemd `StateDirectory=`), separate from the `--sqlite-cache` manifest cache.
 
@@ -145,6 +158,36 @@ The exporter prunes once a day. In the 30-day demo (about 950 runs and 1,300 che
 
 - `start_run()` marks any run still `running` as `aborted`, with its end time set to its last recorded activity, and marks its open image `aborted`.
 - The exporter checks liveness: if the latest run is `running` on this host but its PID is gone, belongs to another program, or the machine has rebooted (boot ID changed), it reports `aborted` rather than a phantom current image.
+
+### 4.7 Following `cvmfs_server publish`
+
+A publish can take long for reasons unrelated to the image: committing catalogs, removing old automatic tags, or the automatic garbage collection. `run_publish()` replaces `os.system("cvmfs_server publish ...")`:
+
+- `subprocess.Popen` with stdout piped (unbuffered) and stderr inherited, so errors still go where they went.
+- stdout is read with `os.read` and written straight to `sys.stdout.buffer`, flushed, so the journal gets exactly the same bytes, progress dots included.
+- The bytes also go to `PublishOutputParser`, a pure class that finds the stage from the start of each line (lines may be split across reads) and counts the dots printed while processing changes (one per 100 items).
+- It returns what `os.system()` returned: 0, exit code times 256, or the signal number; 127 times 256 when the command is missing. The `cvmfs_server publish image=... seconds=... rc=...` line is unchanged.
+- The child is always waited for. On an exception the rest of its output is drained first, so it never blocks on a full pipe. While it runs, SIGINT and SIGQUIT are ignored (as `system()` does) and SIGTERM and SIGHUP are held and delivered again after the child exits, so the sync does not die while `cvmfs_server` writes to a pipe only the sync reads.
+- Following is best effort: a parser or recorder failure stops the following, never the publish or its output. `cvmfs_server publish -v` (one line per item) is not used: it would flood the journal.
+
+| Line starts with | Stage |
+|---|---|
+| `Using auto tag '` (or the start of the publish) | `starting`, "Starting" |
+| `Swissknife Sync: Processing changes` (no prefix before 2.12) | `processing`, "Processing changes" (dots: 100 items each) |
+| `Waiting for upload of files before committing` | `uploading`, "Uploading files" |
+| `Processing hardlinks` | `hardlinks` |
+| `Processing file bundles` | `bundles` |
+| `Committing file catalogs`, `Serialized committing of file catalogs` | `committing`, "Committing catalogs" |
+| `Swissknife Sync: Wait for all uploads to finish` (no prefix before 2.12) | `finishing_uploads` |
+| `Swissknife Sync: Exporting repository manifest` (no prefix before 2.12) | `exporting_manifest` |
+| `Removing outdated automatically generated tags for` | `removing_tags`, "Removing old auto tags" |
+| `Tagging ` | `tagging` |
+| `Flushing file system buffers` | `flushing` |
+| `Signing new manifest` | `signing` |
+| `Running automatic garbage collection` | `gc`, "Garbage collection" |
+| `Remounting newly created repository revision`, `Forcing remount` | `remounting` |
+
+The markers come from `cvmfs/server/cvmfs_server_publish.sh`, `cvmfs/swissknife_sync.cc` and `cvmfs/sync_mediator.cc` (checked against releases 2.9.4, 2.10.1, 2.11.0, 2.12.0, 2.13.0 and `devel`); other lines are ignored. Matching is loose so that older and newer releases work: case-insensitive, on the start of the message, after removing leading dots, bracketed tags and a `Swissknife Sync:` prefix (added in 2.12; older releases print `Processing changes...` without it). Progress dots seen before any "Processing changes" line also mean processing. During a quiet stage the wrapper still wakes every 5 seconds, so the recorded time of the last output lags by at most a few seconds.
 
 ## 5. The snapshot: `status.json`
 
@@ -222,6 +265,10 @@ These additions are optional; a page that does not know them ignores them, and a
 - `entries_url` (top level): `"entries.json"`, present only when the exporter wrote that file in the same export.
 - `runs[].new_failures`: images that failed in that run but not in the previous completed run (omitted when there is no previous completed run, and for aborted and dry runs). `runs[].expand_failed` and `sync.progress.expand_failed`: tag listings that failed (omitted when zero).
 - `stats.new_entries[].position`: 1-based position of a recently added entry in the latest run's list.
+- `current.phases_ran` (list) and `current.path` (`build`, `relink` or `unchanged`): which phases the current attempt actually ran, and how it is publishing the image. Absent from an older recorder, in which case the page draws every phase before the current one as done, as before.
+- `current.items_total`: entries in the built sandbox.
+- `current.publish`, for an image in the publish phase, and for `activity: cleanup` while its publish runs: `{"stage": "committing", "stage_started_at": ..., "last_output_at": ..., "items_done": 12300, "items_total": 48217, "stages": [{"name": "starting", "seconds": 2.1}, ...]}`. `items_done` comes from the progress dots (a lower bound, in steps of 100); `items_total` only for builds; `stages` are the stages already finished in this publish.
+- `stats.publish_stages_7d`: `{"image": [...], "cleanup": [...]}`, per stage in stage order: `{"stage", "n", "p50_s", "p90_s", "max_s", "total_s"}` over the last 7 days.
 
 `entries.json` is the lookup file for the page's search field, built from the database in one indexed pass: `{"schema": 1, "generated_at": ..., "entries": [{"e": entry text, "n": position, "w": wildcard?, "t": [{"i": image, "p": CVMFS path, "o": last outcome, "c": last checked, "u": last built or linked, "f": failing since, "x": last error}]}]}`. `f` and `x` appear only while the latest result for the image is a failure. The exporter uploads it before `status.json`, with the same headers and gzip handling. The page fetches it lazily, only when someone searches, and caches it for 5 minutes. With about 590 entries and 1,700 images it is about 369 KB raw and about 34 KB gzipped (a few percent more per 100 images).
 
@@ -267,6 +314,9 @@ Content, top to bottom:
 3. Banners: a refresh that failed after data was shown, data more than 5 minutes old, and a schema newer than the page knows.
 4. "Needs attention", only when something is abnormal: a possibly stuck phase, an interrupted run or one that ended with an error, images that started failing in the latest run.
 5. The current state: "Current image" (name, source entry and tag position, phase steps, a live timer for the phase, total time on the image, and a meter comparing the build so far with the last build of the same image) with "Run #N" (elapsed, time left, entry progress bar, counts) while running; "Last run #N" when idle.
+   - The phases are a numbered stepper, 1 Manifest, 2 Build, 3 Move, 4 Publish, joined by a line, so their order is visible (and spoken: "step 2 of 4"). Done is a filled circle, the current phase a blue ring with a bold label, a phase to come an empty circle. Phases the image did not need are "skipped" (dashed circle and line, label struck through, screen reader text), and a relink says "Already in CVMFS; updating the link for ...". With an older exporter every phase before the current one is drawn done.
+   - During a publish (of an image, or at the end of the cleanup), under the steps: the stage, the time in it, "last output N s ago", for a build "about 12,300 of 48,000 items processed" with a bar, and the stages done with their durations. After 5 minutes without output it says it has been quiet, as information: garbage collection and catalog commits can be quiet for a long time, so silence alone raises no alarm (the usual "possibly stuck" threshold still applies). None of it is a live region.
+   - History has "Publish time by stage" (last 7 days) when the exporter sends it.
 6. "Up next" (grouped: the rest of the current wildcard, then later entries; when idle, "First up in the next run") and "Recently added to the list" with the time until each entry became available.
 7. "Recently published": images built or linked into CVMFS, with build, publish and size.
 8. "Failing images": last error under the name with its cause, how long it has failed and how many runs in a row, new failures first.
@@ -398,12 +448,14 @@ One-time steps for GitHub Pages hosting (option A), once the workflow is merged:
 
 Upgrade order: for a schema bump, deploy a page that handles both versions first, then upgrade the exporter; when a change only adds fields, upgrade the exporter before the page that uses them (section 6.2, schema version skew).
 
+For the publish stages (database schema 2; `status.json` stays schema 1): install the new `sync_status.py`, `cvmfs-singularity-sync` and `cvmfs-sync-status` on the node together. The first writer to connect adds the columns; a run that was already going keeps writing the old columns only, and the new fields appear from the next run. Then merge the page.
+
 Security summary: no listening sockets on the sync node; S3 credentials live only in the exporter's environment file; viewers get static files with no API or query parameters, and the data URL is fixed at build time (no query-string override); the CORS rule allows read-only methods from one origin; the workflow gets the URL through `env:` and has minimal permissions; published fields are an allow-list with error text scrubbed.
 
 ## 8. Trying it locally
 
 ```
-python3 status/demo_data.py --db /tmp/demo.sqlite --state running   # or idle, stuck
+python3 status/demo_data.py --db /tmp/demo.sqlite --state running   # or idle, stuck, publish, build-publish, cleanup
 ./cvmfs-sync-status --db /tmp/demo.sqlite show
 ./cvmfs-sync-status --db /tmp/demo.sqlite export --out /tmp/public --no-prune
 python3 -m http.server -d /tmp/public 8000                         # open http://localhost:8000/
