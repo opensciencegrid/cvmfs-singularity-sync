@@ -13,7 +13,7 @@ statistics) to a local SQLite database with `--status-db`. Read it on the node w
 `./cvmfs-sync-status`, or publish a read-only dashboard:
 
 - `./cvmfs-sync-status export` (run every minute by `cvmfs-singularity-sync-status.timer`)
-  pushes `status.json` to an S3 bucket, gzip-compressed by default.
+  pushes `status.json` and `entries.json` (the image lookup behind the page's search field) to an S3 bucket, gzip-compressed by default.
 - The dashboard page (`status/index.html`) is published to GitHub Pages by the
   "Status dashboard (GitHub Pages)" workflow and fetches `status.json` from the bucket.
   This needs the repository variable `STATUS_JSON_URL` and a CORS rule on the bucket

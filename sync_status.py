@@ -12,6 +12,7 @@ StatusRecorder method ever raises.
 """
 
 import contextlib
+import fnmatch
 import functools
 import hashlib
 import json
@@ -25,6 +26,7 @@ from urllib.parse import quote
 
 SCHEMA_VERSION = 1
 SNAPSHOT_SCHEMA = 1
+ENTRIES_SCHEMA = 1
 
 DEFAULT_DB = os.environ.get('CVMFS_SYNC_STATUS_DB',
                             '/var/lib/cvmfs-singularity-sync/status.sqlite')
@@ -241,7 +243,7 @@ def _percentile(values, pct):
 
 def _run_counts(conn, run_id):
     counts = {'checked': 0, 'unchanged': 0, 'built': 0, 'relinked': 0,
-              'failed': 0, 'verified': 0}
+              'failed': 0, 'verified': 0, 'expand_failed': 0}
     rows = conn.execute(
         "SELECT outcome, COUNT(*) FROM image_runs "
         "WHERE run_id = ? AND finished_at IS NOT NULL GROUP BY outcome", (run_id,))
@@ -254,6 +256,7 @@ def _run_counts(conn, run_id):
             counts['checked'] += count
         elif outcome == 'expand_failed':
             counts['failed'] += count
+            counts['expand_failed'] += count
     return counts
 
 
@@ -814,6 +817,29 @@ def _daily(conn, now, days=30):
     return out
 
 
+def _new_failures(conn, run_rows):
+    """{run_id: number of images that failed in the run but not in the previous completed run}.
+
+    Only for completed or running real runs that have a previous completed run to compare with.
+    """
+    previous = {}
+    for r in run_rows:
+        if r['dry_run'] or r['state'] not in ('running', 'completed'):
+            continue
+        prev = _previous_completed_run(conn, r['run_id'])
+        if prev is not None:
+            previous[r['run_id']] = prev['run_id']
+    if not previous:
+        return {}
+    wanted = sorted(set(previous) | set(previous.values()))
+    failed = {run_id: set() for run_id in wanted}
+    for run_id, image in conn.execute(
+            "SELECT run_id, image FROM image_runs WHERE outcome IN ('failed', 'expand_failed') "
+            "AND run_id IN (%s)" % ','.join('?' * len(wanted)), wanted):
+        failed[run_id].add(image)
+    return {run_id: len(failed[run_id] - failed[prev]) for run_id, prev in previous.items()}
+
+
 def build_snapshot(conn, now=None, timer_interval=900, check_liveness=True,
                    repository='singularity.opensciencegrid.org',
                    recent_limit=25, next_limit=10, runs_limit=15, failing_limit=20):
@@ -1015,8 +1041,13 @@ def build_snapshot(conn, now=None, timer_interval=900, check_liveness=True,
     snap['failing'], snap['failing_total'] = _failing(
         conn, now, latest_completed['run_id'] if latest_completed else None, run_id, failing_limit)
 
+    run_rows = conn.execute("SELECT * FROM runs ORDER BY run_id DESC LIMIT ?", (runs_limit,)).fetchall()
+    new_failures = _new_failures(conn, run_rows)
+    expand_failed = {row[0]: row[1] for row in conn.execute(
+        "SELECT run_id, COUNT(*) FROM image_runs WHERE outcome = 'expand_failed' AND run_id IN (%s) "
+        "GROUP BY run_id" % ','.join('?' * len(run_rows)), [r['run_id'] for r in run_rows])} if run_rows else {}
     runs = []
-    for r in conn.execute("SELECT * FROM runs ORDER BY run_id DESC LIMIT ?", (runs_limit,)):
+    for r in run_rows:
         state = r['state']
         if state == 'running':
             counts = _run_counts(conn, r['run_id'])
@@ -1026,7 +1057,7 @@ def build_snapshot(conn, now=None, timer_interval=900, check_liveness=True,
             counts = {'checked': r['n_checked'], 'unchanged': r['n_unchanged'],
                       'built': r['n_built'], 'relinked': r['n_relinked'], 'failed': r['n_failed']}
         end = r['finished_at'] if r['finished_at'] is not None else (now if state == 'running' else None)
-        runs.append({
+        item = {
             'run_id': r['run_id'],
             'state': state,
             'started_at': _iso(r['started_at']),
@@ -1039,7 +1070,14 @@ def build_snapshot(conn, now=None, timer_interval=900, check_liveness=True,
             'built': counts.get('built'),
             'relinked': counts.get('relinked'),
             'failed': counts.get('failed'),
-        })
+        }
+        # Optional: how many of the failed checks were tag-listing failures, and how many
+        # images failed in this run that did not fail in the previous completed run.
+        if expand_failed.get(r['run_id']):
+            item['expand_failed'] = expand_failed[r['run_id']]
+        if state in ('running', 'completed') and r['run_id'] in new_failures:
+            item['new_failures'] = new_failures[r['run_id']]
+        runs.append(item)
     snap['runs'] = runs
 
     # -- statistics ----------------------------------------------------------
@@ -1062,17 +1100,148 @@ def build_snapshot(conn, now=None, timer_interval=900, check_liveness=True,
             "AND finished_at >= ? GROUP BY image HAVING n > 1 ORDER BY n DESC, image LIMIT 5",
             (now - 30 * DAY,))]
     new_entries = []
-    for r in conn.execute(
-            "SELECT entry, first_seen_at, first_published_at FROM entry_first_seen "
-            "WHERE baseline = 0 ORDER BY first_seen_at DESC LIMIT 10"):
-        new_entries.append({
+    new_rows = conn.execute(
+        "SELECT entry, first_seen_at, first_published_at FROM entry_first_seen "
+        "WHERE baseline = 0 ORDER BY first_seen_at DESC LIMIT 10").fetchall()
+    # Position of each entry in the latest run's list (1-based), so the page can say where a
+    # pending entry is in the queue.
+    positions = {}
+    if new_rows:
+        positions = {row[0]: row[1] + 1 for row in conn.execute(
+            "SELECT entry, idx FROM run_entries WHERE run_id = ? AND entry IN (%s)"
+            % ','.join('?' * len(new_rows)), [run_id] + [r['entry'] for r in new_rows])}
+    for r in new_rows:
+        item = {
             'entry': r['entry'],
             'first_seen_at': _iso(r['first_seen_at']),
             'first_published_at': _iso(r['first_published_at']),
             'time_to_publish_s': _round(r['first_published_at'] - r['first_seen_at'], 0)
             if r['first_published_at'] is not None else None,
-        })
+        }
+        if r['entry'] in positions:
+            item['position'] = positions[r['entry']]
+        new_entries.append(item)
     stats['new_entries'] = new_entries
     stats['daily'] = _daily(conn, now)
     snap['stats'] = stats
     return snap
+
+
+# ---------------------------------------------------------------------------
+# Reading: the entries.json lookup file
+# ---------------------------------------------------------------------------
+
+def cvmfs_path(image, repository):
+    """Where an image is published: /cvmfs/<repository>/<namespace>/<repo>:<tag>.
+
+    The same rule as cvmfsPath() in status/index.html: drop the registry, keep the rest.
+    """
+    return '/cvmfs/%s/%s' % (repository, '/'.join(image.split('/')[1:]))
+
+
+def _chunks(items, size=400):
+    for start in range(0, len(items), size):
+        yield items[start:start + size]
+
+
+def _failure_starts(conn, images):
+    """{image: first failure time of its current streak} for images whose latest result is a failure."""
+    out = {}
+    for chunk in _chunks(images):
+        marks = ','.join('?' * len(chunk))
+        rows = conn.execute(
+            "SELECT f.image, MIN(f.finished_at) FROM image_runs f "
+            "LEFT JOIN (SELECT image, MAX(finished_at) AS ok FROM image_runs "
+            "           WHERE outcome IN (%s) AND image IN (%s) GROUP BY image) s ON s.image = f.image "
+            "WHERE f.image IN (%s) AND f.outcome IN ('failed', 'expand_failed') "
+            "AND f.finished_at > COALESCE(s.ok, 0) GROUP BY f.image"
+            % (','.join('?' * len(SUCCESS_OUTCOMES)), marks, marks),
+            SUCCESS_OUTCOMES + tuple(chunk) + tuple(chunk))
+        out.update({image: since for image, since in rows})
+    return out
+
+
+def build_entries(conn, now=None, repository='singularity.opensciencegrid.org'):
+    """Build the entries.json document (a dict): every entry of the latest run's list with the
+    images known for it, so that a page can answer "is my image on CVMFS?".
+
+    Field names are short because there are about 1,800 images.  Entry record: e entry text,
+    n position in the list (1-based), w wildcard flag, t images.  Image record: i image name,
+    p CVMFS path, o outcome of the latest check, c when it was checked, u when it was last
+    built or linked (published), f when it started failing and x its last error (both only
+    while its latest result is a failure).  Absent keys mean "not known" (never checked, never
+    published since records began, not failing).
+
+    Two aggregate queries over image_runs, then one for the failing images; no per-image loops.
+    """
+    now = now if now is not None else time.time()
+    doc = {'schema': ENTRIES_SCHEMA, 'generated_at': _iso(now), 'entries': []}
+    run = conn.execute("SELECT run_id FROM runs ORDER BY run_id DESC LIMIT 1").fetchone()
+    if run is None:
+        return doc
+    listed = [row[0] for row in conn.execute(
+        "SELECT entry FROM run_entries WHERE run_id = ? ORDER BY idx", (run['run_id'],))]
+
+    records = []
+    exact = {}      # normalised entry -> record (plain entries and the glob itself)
+    wild = {}       # repository part -> [(tag pattern, record)]
+    for position, entry in enumerate(listed, 1):
+        record = {'e': entry, 'n': position, 'w': '*' in entry, 't': []}
+        records.append(record)
+        normal = normalize_image(entry)
+        exact.setdefault(normal, record)
+        if record['w']:
+            repo, _, pattern = normal.rpartition(':')
+            wild.setdefault(repo, []).append((pattern, record))
+
+    def owner(image):
+        record = exact.get(image)
+        if record is not None:
+            return record
+        repo, _, tag = image.rpartition(':')
+        for pattern, candidate in wild.get(repo, ()):
+            if fnmatch.fnmatchcase(tag, pattern):
+                return candidate
+        return None
+
+    latest = conn.execute(
+        "SELECT r.image, r.outcome, r.finished_at, r.error FROM image_runs r JOIN "
+        "(SELECT MAX(id) AS id FROM image_runs WHERE finished_at IS NOT NULL AND outcome != 'aborted' "
+        " GROUP BY image) m ON r.id = m.id").fetchall()
+    published = dict(conn.execute(
+        "SELECT image, MAX(finished_at) FROM image_runs WHERE outcome IN ('built', 'relinked') "
+        "GROUP BY image").fetchall())
+    failing = [row['image'] for row in latest if row['outcome'] in FAIL_OUTCOMES]
+    since = _failure_starts(conn, failing) if failing else {}
+
+    seen = set()
+    for row in latest:
+        image, outcome = row['image'], row['outcome']
+        if outcome == 'expanded':
+            continue  # only a marker that ended a tag-listing failure streak
+        record = owner(image)
+        if record is None:
+            continue  # no longer in the list
+        item = {'i': image}
+        if not image.endswith(':*') and '*' not in image.rpartition(':')[2]:
+            item['p'] = cvmfs_path(image, repository)
+        item['o'] = outcome
+        item['c'] = _iso(row['finished_at'])
+        if published.get(image) is not None:
+            item['u'] = _iso(published[image])
+        if outcome in FAIL_OUTCOMES:
+            if since.get(image) is not None:
+                item['f'] = _iso(since[image])
+            if row['error']:
+                item['x'] = row['error']
+        record['t'].append(item)
+        seen.add(image)
+    # A plain entry that has never been checked still names its one image.
+    for record in records:
+        if not record['w']:
+            image = normalize_image(record['e'])
+            if image not in seen:
+                record['t'].append({'i': image, 'p': cvmfs_path(image, repository)})
+        record['t'].sort(key=lambda item: item['i'])
+    doc['entries'] = records
+    return doc

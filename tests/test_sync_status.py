@@ -427,6 +427,245 @@ class RecorderTest(Base):
         self.assertEqual(daily[-1]['built'], 1)
 
 
+class EntriesTest(Base):
+    def entries(self, **kwargs):
+        conn = sync_status.connect(self.db, readonly=True)
+        try:
+            return sync_status.build_entries(conn, now=self.clock(), **kwargs)
+        finally:
+            conn.close()
+
+    def test_empty_database(self):
+        conn = sync_status.connect(self.db)
+        conn.close()
+        doc = self.entries()
+        self.assertEqual(doc['schema'], sync_status.ENTRIES_SCHEMA)
+        self.assertEqual(doc['entries'], [])
+        self.assertTrue(doc['generated_at'].endswith('Z'))
+
+    def test_one_record_per_entry_in_list_order(self):
+        self.first_run()
+        doc = self.entries()
+        self.assertEqual(doc['schema'], 1)
+        self.assertEqual([(e['n'], e['e'], e['w']) for e in doc['entries']],
+                         [(1, 'ubuntu:latest', False), (2, 'org/tool:*', True), (3, 'ghcr.io/org/app:v1', False)])
+        ubuntu, tool, app = doc['entries']
+        self.assertEqual(len(ubuntu['t']), 1)
+        item = ubuntu['t'][0]
+        self.assertEqual(item['i'], HUB + '/library/ubuntu:latest')
+        self.assertEqual(item['p'], '/cvmfs/singularity.opensciencegrid.org/library/ubuntu:latest')
+        self.assertEqual(item['o'], 'built')
+        self.assertEqual(item['c'], sync_status._iso(T0 + 1 + 100 + 20))  # manifest 1 + build + publish
+        self.assertEqual(item['u'], item['c'])
+        self.assertNotIn('f', item)
+        self.assertNotIn('x', item)
+
+    def test_wildcard_tags_listed_with_outcome_and_publication(self):
+        self.first_run()
+        tool = self.entries()['entries'][1]
+        self.assertEqual([(t['i'], t['o']) for t in tool['t']],
+                         [(HUB + '/org/tool:1.0', 'unchanged'), (HUB + '/org/tool:2.0', 'relinked')])
+        self.assertNotIn('u', tool['t'][0])      # never built or linked on record
+        self.assertIn('u', tool['t'][1])         # linked
+        self.assertEqual(tool['t'][1]['p'], '/cvmfs/singularity.opensciencegrid.org/org/tool:2.0')
+
+    def test_registry_and_nested_repository_paths(self):
+        self.assertEqual(sync_status.cvmfs_path('ghcr.io/org/sub/app:v1', 'repo.example'),
+                         '/cvmfs/repo.example/org/sub/app:v1')
+        self.assertEqual(sync_status.cvmfs_path(HUB + '/library/ubuntu:latest', 'r'), '/cvmfs/r/library/ubuntu:latest')
+        self.first_run()
+        app = self.entries(repository='other.repo')['entries'][2]['t'][0]
+        self.assertEqual(app['p'], '/cvmfs/other.repo/org/app:v1')
+
+    def test_failing_image_has_start_and_error_only_while_failing(self):
+        entries = ['org/a:1', 'org/b:1']
+        for a, b in (('unchanged', 'unchanged'), ('failed', 'unchanged'), ('failed', 'failed')):
+            rec = self.recorder()
+            rec.start_run('list', entries)
+            rec.entry(0)
+            self.image(rec, HUB + '/org/a:1', a, error='RuntimeError: boom')
+            rec.entry(1)
+            self.image(rec, HUB + '/org/b:1', b, error='ConnectionError: down')
+            rec.finish_run(1)
+            self.clock.tick(1000)
+        a, b = [e['t'][0] for e in self.entries()['entries']]
+        self.assertEqual((a['o'], a['x']), ('failed', 'RuntimeError: boom'))
+        self.assertEqual((b['o'], b['x']), ('failed', 'ConnectionError: down'))
+        # a started failing one run before b.
+        self.assertLess(a['f'], b['f'])
+        # The snapshot agrees about who is failing and since when.
+        failing = {f['image']: f['failing_since'] for f in self.snapshot()['failing']}
+        self.assertEqual(failing, {HUB + '/org/a:1': a['f'], HUB + '/org/b:1': b['f']})
+        # Recovery clears both fields.
+        rec = self.recorder()
+        rec.start_run('list', entries)
+        rec.entry(0)
+        self.image(rec, HUB + '/org/a:1', 'unchanged')
+        rec.entry(1)
+        self.image(rec, HUB + '/org/b:1', 'unchanged')
+        rec.finish_run(0)
+        for item in [e['t'][0] for e in self.entries()['entries']]:
+            self.assertEqual(item['o'], 'unchanged')
+            self.assertNotIn('f', item)
+            self.assertNotIn('x', item)
+
+    def test_tag_listing_failure_is_attached_to_its_wildcard(self):
+        glob = HUB + '/org/tool:*'
+        rec = self.recorder()
+        rec.start_run('list', ['org/tool:*'])
+        rec.entry(0)
+        rec.expand_failed(glob, 'ConnectionError: Max retries exceeded')
+        rec.finish_run(1)
+        item = self.entries()['entries'][0]['t'][0]
+        self.assertEqual((item['i'], item['o'], item['x']), (glob, 'expand_failed', 'ConnectionError: Max retries exceeded'))
+        self.assertNotIn('p', item)  # a glob has no path
+        # Once listing works again the marker row hides the failure and the tags show.
+        self.clock.tick(1000)
+        rec = self.recorder()
+        rec.start_run('list', ['org/tool:*'])
+        rec.entry(0)
+        rec.expanded(glob, ['1.0'])
+        self.image(rec, HUB + '/org/tool:1.0', 'unchanged')
+        rec.finish_run(0)
+        self.assertEqual([t['i'] for t in self.entries()['entries'][0]['t']], [HUB + '/org/tool:1.0'])
+
+    def test_new_and_removed_entries(self):
+        self.first_run()
+        self.clock.tick(1000)
+        rec = self.recorder()
+        # org/app:v1 was removed from the list, org/new:1 was added and not checked yet.
+        rec.start_run('list', ['ubuntu:latest', 'org/tool:*', 'org/new:1'])
+        rec.entry(0)
+        doc = self.entries()
+        self.assertEqual([e['e'] for e in doc['entries']], ['ubuntu:latest', 'org/tool:*', 'org/new:1'])
+        new = doc['entries'][2]
+        self.assertEqual(new['t'], [{'i': HUB + '/org/new:1', 'p': '/cvmfs/singularity.opensciencegrid.org/org/new:1'}])
+        images = [t['i'] for e in doc['entries'] for t in e['t']]
+        self.assertNotIn('ghcr.io/org/app:v1', images)
+
+    def test_aborted_check_is_ignored_and_json_serialisable(self):
+        self.first_run()
+        rec = self.recorder()
+        rec.start_run('list', ['ubuntu:latest'])
+        rec.entry(0)
+        rec.image_start(HUB + '/library/ubuntu:latest')   # killed mid check
+        self.clock.tick(60)
+        rec = self.recorder()
+        rec.start_run('list', ['ubuntu:latest'])          # marks the killed run aborted
+        item = self.entries()['entries'][0]['t'][0]
+        self.assertEqual(item['o'], 'built')              # the earlier real result, not 'aborted'
+        json.dumps(self.entries())
+
+    def test_realistic_size_and_speed(self):
+        import time as _time
+        entries = ['ns%d/img%d:%s' % (i % 40, i, '*' if i % 5 == 0 else 'latest') for i in range(588)]
+        rec = self.recorder()
+        with rec.batch():
+            for run in range(3):
+                rec.start_run('https://example.org/list', entries)
+                for idx, entry in enumerate(entries):
+                    rec.entry(idx)
+                    base = HUB + '/' + entry.rsplit(':', 1)[0]
+                    if entry.endswith('*'):
+                        tags = ['v1.%d.%d' % (a, b) for a in range(3) for b in range(5)][:int(11 + idx % 5)]
+                        rec.expanded(base + ':*', tags)
+                        names = [base + ':' + t for t in tags]
+                    else:
+                        names = [base + ':latest']
+                    for name in names:
+                        self.image(rec, name, 'unchanged', manifest=0.01)
+                rec.finish_run(0)
+                self.clock.tick(900)
+        started = _time.time()
+        doc = self.entries()
+        elapsed = _time.time() - started
+        images = sum(len(e['t']) for e in doc['entries'])
+        self.assertEqual(len(doc['entries']), 588)
+        self.assertGreater(images, 1200)
+        raw = json.dumps(doc, separators=(',', ':')).encode()
+        self.assertLess(len(raw), 600 * 1024)
+        self.assertLess(len(gzip.compress(raw, mtime=0)), 80 * 1024)
+        self.assertLess(elapsed, 3.0)
+        self.assertEqual([e['n'] for e in doc['entries']], list(range(1, 589)))
+
+
+class RunCountsTest(Base):
+    def run_with(self, failing, entries=None, listing_fails=False):
+        entries = entries or ['org/a:1', 'org/b:1', 'org/c:1']
+        rec = self.recorder()
+        rec.start_run('list', entries)
+        for i, entry in enumerate(entries):
+            rec.entry(i)
+            self.image(rec, HUB + '/' + entry, 'failed' if entry in failing else 'unchanged', error='boom')
+        if listing_fails:
+            rec.entry(0)
+            rec.expand_failed(HUB + '/org/w:*', 'ConnectionError: Max retries exceeded')
+        rec.finish_run(1 if failing else 0)
+        self.clock.tick(1000)
+        return rec
+
+    def test_new_failures_per_run(self):
+        self.run_with({'org/a:1'})                     # run 1: first run, nothing to compare with
+        self.run_with({'org/a:1', 'org/b:1'})          # run 2: b is new
+        self.run_with({'org/a:1', 'org/b:1'})          # run 3: nothing new
+        self.run_with({'org/b:1', 'org/c:1'})          # run 4: c is new, a recovered
+        runs = {r['run_id']: r for r in self.snapshot()['runs']}
+        self.assertNotIn('new_failures', runs[1])
+        self.assertEqual([runs[i]['new_failures'] for i in (2, 3, 4)], [1, 0, 1])
+        self.assertEqual([runs[i]['failed'] for i in (2, 3, 4)], [2, 2, 2])
+
+    def test_running_run_compares_with_last_completed(self):
+        self.run_with({'org/a:1'})
+        rec = self.recorder()
+        rec.start_run('list', ['org/a:1', 'org/b:1'])
+        rec.entry(0)
+        self.image(rec, HUB + '/org/a:1', 'failed', error='boom')
+        rec.entry(1)
+        self.image(rec, HUB + '/org/b:1', 'failed', error='boom')
+        runs = self.snapshot()['runs']
+        self.assertEqual((runs[0]['state'], runs[0]['new_failures']), ('running', 1))
+
+    def test_aborted_and_dry_runs_have_no_new_failures(self):
+        self.run_with({'org/a:1'})
+        rec = self.recorder()
+        rec.start_run('list', ['org/a:1'], dry_run=True)
+        rec.entry(0)
+        self.image(rec, HUB + '/org/a:1', 'failed', error='boom')
+        rec.finish_run(1)
+        rec = self.recorder()
+        rec.start_run('list', ['org/a:1'])
+        rec.entry(0)
+        self.image(rec, HUB + '/org/a:1', 'failed', error='boom')
+        self.clock.tick(5)
+        rec = self.recorder()
+        rec.start_run('list', ['org/a:1'])   # run 3 was killed
+        runs = {r['run_id']: r for r in self.snapshot()['runs']}
+        self.assertNotIn('new_failures', runs[2])
+        self.assertEqual(runs[3]['state'], 'aborted')
+        self.assertNotIn('new_failures', runs[3])
+
+    def test_expand_failed_counts_are_reported(self):
+        self.run_with({'org/a:1'}, listing_fails=True)
+        self.run_with({'org/a:1'})
+        snap = self.snapshot()
+        runs = {r['run_id']: r for r in snap['runs']}
+        self.assertEqual(runs[1]['failed'], 2)
+        self.assertEqual(runs[1]['expand_failed'], 1)
+        self.assertNotIn('expand_failed', runs[2])
+        rec = self.recorder()
+        rec.start_run('list', ['org/w:*'])
+        rec.entry(0)
+        rec.expand_failed(HUB + '/org/w:*', 'ConnectionError: x')
+        progress = self.snapshot()['sync']['progress']
+        self.assertEqual((progress['failed'], progress['expand_failed']), (1, 1))
+
+    def test_new_entry_position_in_list(self):
+        self.run_with(set(), ['ubuntu:latest'])
+        self.run_with(set(), ['ubuntu:latest', 'org/x:1', 'org/new:1'])
+        new = self.snapshot()['stats']['new_entries']
+        self.assertEqual({n['entry']: n['position'] for n in new}, {'org/x:1': 2, 'org/new:1': 3})
+
+
 class HelperTest(unittest.TestCase):
     def test_sanitize_error(self):
         s = sync_status.sanitize_error
@@ -651,7 +890,7 @@ class CliTest(Base):
             s3.delete_object(Bucket='status', Key='sync/index.html')
             self.run_cli('export', '--out', out, '--s3-bucket', 'status', '--s3-prefix', 'sync', '--no-prune')
             keys = [o['Key'] for o in s3.list_objects_v2(Bucket='status')['Contents']]
-            self.assertEqual(keys, ['sync/status.json'])
+            self.assertEqual(keys, ['sync/entries.json', 'sync/status.json'])
 
     def test_export_reports_s3_failure(self):
         try:
@@ -705,6 +944,73 @@ class CliTest(Base):
         self.assertEqual(gzip.decompress(body), local)
         self.assertIn('index.html', objs)
 
+    def test_export_writes_and_uploads_entries_json(self):
+        self.require_s3_libs()
+        rc, objs, local, _ = self.s3_export()
+        self.assertEqual(rc, 0)
+        status = json.loads(local)
+        self.assertEqual(status['entries_url'], 'entries.json')
+        with open(os.path.join(self.tmp, 'public', 'entries.json'), 'rb') as fp:
+            local_entries = fp.read()
+        encoding, body = objs['entries.json']
+        self.assertEqual(encoding, 'gzip')                      # same treatment as status.json
+        self.assertEqual(gzip.decompress(body), local_entries)
+        doc = json.loads(local_entries)
+        self.assertEqual((doc['schema'], [e['e'] for e in doc['entries']]),
+                         (1, ['ubuntu:latest', 'org/tool:*', 'ghcr.io/org/app:v1']))
+        self.assertEqual(doc['generated_at'], status['generated_at'])
+        # Both files are uploaded with the same headers.
+        import boto3
+        from moto import mock_aws
+        env = {'AWS_ACCESS_KEY_ID': 'test', 'AWS_SECRET_ACCESS_KEY': 'test', 'AWS_DEFAULT_REGION': 'us-east-1'}
+        with mock.patch.dict(os.environ, env), mock_aws():
+            s3 = boto3.client('s3', region_name='us-east-1')
+            s3.create_bucket(Bucket='status')
+            self.run_cli('export', '--out', os.path.join(self.tmp, 'public'), '--s3-bucket', 'status',
+                         '--s3-prefix', 'p', '--no-prune')
+            a = s3.head_object(Bucket='status', Key='p/status.json')
+            b = s3.head_object(Bucket='status', Key='p/entries.json')
+            for field in ('ContentType', 'CacheControl', 'ContentEncoding'):
+                self.assertEqual(a[field], b[field], field)
+
+    def test_export_entries_json_uncompressed_with_no_gzip(self):
+        self.require_s3_libs()
+        rc, objs, local, _ = self.s3_export('--no-gzip')
+        encoding, body = objs['entries.json']
+        self.assertIsNone(encoding)
+        with open(os.path.join(self.tmp, 'public', 'entries.json'), 'rb') as fp:
+            self.assertEqual(body, fp.read())
+
+    def test_export_local_only_writes_entries_json(self):
+        self.first_run()
+        out = os.path.join(self.tmp, 'public')
+        rc, _ = self.run_cli('export', '--out', out, '--no-prune')
+        self.assertEqual(rc, 0)
+        with open(os.path.join(out, 'status.json')) as fp:
+            self.assertEqual(json.load(fp)['entries_url'], 'entries.json')
+        with open(os.path.join(out, 'entries.json')) as fp:
+            self.assertEqual(len(json.load(fp)['entries']), 3)
+        # The plain snapshot (json command, build_snapshot) never carries the pointer.
+        self.assertNotIn('entries_url', json.loads(self.run_cli('json')[1]))
+
+    def test_export_without_entries_json_omits_the_pointer(self):
+        self.first_run()
+        out = os.path.join(self.tmp, 'public')
+        os.makedirs(out)
+        with open(os.path.join(out, 'entries.json'), 'w') as fp:
+            fp.write('{}')                                    # a stale file from an earlier export
+        err = io.StringIO()
+        with mock.patch.object(sync_status, 'build_entries', side_effect=RuntimeError('boom')), \
+                contextlib.redirect_stderr(err):
+            rc, _ = self.run_cli('export', '--out', out, '--no-prune')
+        self.assertEqual(rc, 1)
+        self.assertIn('entries.json', err.getvalue())
+        with open(os.path.join(out, 'status.json')) as fp:
+            status = json.load(fp)
+        self.assertNotIn('entries_url', status)               # the page must not look for the file
+        self.assertEqual(status['sync']['state'], 'idle')      # status.json is still exported
+        self.assertFalse(os.path.exists(os.path.join(out, 'entries.json')))
+
     def test_export_no_gzip(self):
         self.require_s3_libs()
         for args, extra in ((('--no-gzip',), None), ((), {'STATUS_S3_GZIP': '0'}),
@@ -731,7 +1037,7 @@ class CliTest(Base):
                 self.setUp()
                 rc, objs, local, _ = self.s3_export(*args, extra_env=extra)
                 self.assertEqual(rc, 0)
-                self.assertEqual(sorted(objs), ['status.json'])
+                self.assertEqual(sorted(objs), ['entries.json', 'status.json'])
                 self.assertTrue(os.path.exists(os.path.join(self.tmp, 'public', 'index.html')))
                 self.assertFalse(os.path.exists(os.path.join(self.tmp, 'public', '.index.html.uploaded')))
 

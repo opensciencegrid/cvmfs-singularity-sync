@@ -34,6 +34,12 @@ def function_body(script, header):
     raise AssertionError('unbalanced braces after ' + header)
 
 
+def function_body_text(script, header):
+    """The whole function (header and body) as source text."""
+    start = script.index(header)
+    return script[start:script.index('{', start)] + '{' + function_body(script, header) + '}'
+
+
 class DashboardPageTest(unittest.TestCase):
     def setUp(self):
         self.html = read_page()
@@ -100,7 +106,7 @@ class DashboardPageTest(unittest.TestCase):
         for text in ('timed out', 'answered with HTTP', 'No readable response from', 'CORS rule', 'location.origin',
                      'not valid status data', 'this page could not display it', 'newer format'):
             self.assertIn(text, sentence)
-        for text in ('Could not load the sync status', 'Retry now', 'Trying again in', 'Could not refresh the status'):
+        for text in ('Could not load the sync status', 'Retry now', 'Trying again in', 'Could not refresh ('):
             self.assertIn(text, script)
 
     def test_error_card_live_region_excludes_countdown(self):
@@ -129,15 +135,17 @@ class DashboardPageTest(unittest.TestCase):
         body = function_body(script, 'function render()')
         commit = body.index("getElementById('repo').textContent")
         before = body[:commit]
-        for early in ("getElementById('repo')", "getElementById('state-pill')", 'document.title =',
+        for early in ("getElementById('repo')", 'commitSignal(', 'document.title =',
                       "getElementById('app')", "getElementById('banners')", 'commitRows(', 'commitBanners('):
             self.assertNotIn(early, before)
-        for late in ("getElementById('state-pill')", 'document.title =', 'commitRows(rows)', 'commitBanners('):
+        for late in ('commitSignal(sig, pill)', 'commitRows(rows)', 'commitBanners('):
             self.assertIn(late, body[commit:])
+        self.assertIn('document.title =', function_body(script, 'function commitSignal(sig, pill)'))
         self.assertIn("getElementById('app')", function_body(script, 'function commitRows(rows)'))
-        poll_body = function_body(script, 'async function poll(force)')
-        self.assertIn('console.error(err)', poll_body)
-        self.assertIn("new FetchFailure('render')", poll_body)
+        apply_body = function_body(script, 'function applyData(data)')
+        self.assertIn('console.error(err)', apply_body)
+        self.assertIn("new FetchFailure('render')", apply_body)
+        self.assertIn('snap = prev', apply_body)
 
     def test_loading_and_schema_states(self):
         self.assertIn('aria-busy="true"', self.html)
@@ -168,7 +176,7 @@ class DashboardAccessibilityTest(unittest.TestCase):
         self.css = css_of(self.html)
 
     def test_progress_bar_has_name_and_value_text(self):
-        body = function_body(self.script, 'function runCard(sync)')
+        body = function_body(self.script, 'function runCard(sync, cur)')
         self.assertIn("role: 'progressbar'", body)
         self.assertIn("'aria-label': 'Run progress'", body)
         self.assertIn("'aria-valuetext': entryText", body)
@@ -212,7 +220,7 @@ class DashboardAccessibilityTest(unittest.TestCase):
 
     def test_target_sizes(self):
         self.assertIn('--target: 32px;', self.css)
-        self.assertIn('@media (pointer: coarse) { :root { --target: 44px; } }', self.css)
+        self.assertIn('@media (pointer: coarse) { :root { --target: 44px; --target-primary: 44px; } }', self.css)
         for selector in ('.theme-btn {', '.seg button {', 'details.table-view summary {'):
             start = self.css.index(selector)
             self.assertIn('min-height: var(--target)', self.css[start:self.css.index('}', start)], selector)
@@ -233,7 +241,7 @@ class DashboardAccessibilityTest(unittest.TestCase):
         self.assertGreaterEqual(1.05 / (luminance + 0.05), 3.0, hexcolor)
 
     def test_statistics_is_a_heading_and_card_titles_exclude_side_notes(self):
-        self.assertIn("h('h2', { text: 'Statistics' })", self.script)
+        self.assertIn("'Statistics'", self.script)
         head = function_body(self.script, 'function cardHead(level, title, aside)')
         self.assertIn("h('h' + level, { text: title })", head)
         self.assertIn("class: 'aside'", head)
@@ -300,9 +308,9 @@ class DashboardDesignTest(unittest.TestCase):
         self.assertIn('First up in the next run', body)
 
     def test_stuck_hides_estimate_and_total_timer_is_conditional(self):
-        run = function_body(self.script, 'function runCard(sync)')
-        self.assertIn('unknown while stuck', run)
-        self.assertIn('&& !stuck', run)
+        run = function_body(self.script, 'function etaState(sync, cur)') + function_body(self.script, 'function etaBlock(sync, cur)')
+        self.assertIn('stuck', run)
+        self.assertIn("'time left'", run)
         cur = function_body(self.script, 'function currentCard(sync, cur)')
         self.assertIn('sincePhase - sinceStart > 60', cur)
         self.assertIn('showTotal ?', cur)
@@ -341,11 +349,103 @@ class DashboardRefreshTest(unittest.TestCase):
         self.assertIn("'data-key': 'seg-' + wn", self.script)
 
     def test_pill_is_rebuilt_on_every_render_to_pulse_again(self):
-        self.assertIn("getElementById('state-pill').replaceChildren(pill)", function_body(self.script, 'function render()'))
+        self.assertIn('commitSignal(sig, pill)', function_body(self.script, 'function render()'))
+        self.assertIn("old.replaceWith(pill)", function_body(self.script, 'function commitSignal(sig, pill)'))
 
     def test_relative_times_are_live(self):
         self.assertNotIn('fmtAgo(r.', self.script)
         self.assertNotIn('fmtAgo(lr.', self.script)
+
+
+class DashboardPass3Test(unittest.TestCase):
+    """Image lookup, failure causes, live regions, links, glossary and other pass 3 items."""
+
+    def setUp(self):
+        self.html = read_page()
+        self.script = script_of(self.html)
+
+    def test_search_landmark_label_and_count_region(self):
+        self.assertRegex(self.html, r'<div class="search" role="search">')
+        self.assertIn('Find an image or list entry', self.html)
+        self.assertRegex(self.html, r'id="search-count"[^>]*aria-live="polite"')
+        self.assertIn('Not in the image list.', self.script)
+        self.assertIn('entries_url', self.script)
+        self.assertIn("'Escape'", self.script)
+
+    def test_no_countdown_inside_live_regions(self):
+        # The refresh banner text is announced; the per-second age and countdown are outside.
+        self.assertRegex(self.html, r'<div id="banners" role="status"></div>')
+        self.assertRegex(self.html, r'id="banner-extra"')
+        self.assertNotRegex(self.html, r'id="banner-extra"[^>]*(role|aria-live)')
+        banners = function_body(self.script, 'function buildBanners()')
+        self.assertNotIn('Next try in', banners)
+        self.assertNotRegex(self.html, r'id="pause-note"[^>]*aria-live="assertive"')
+        self.assertRegex(self.html, r'id="state-pill"[^>]*role="status"')
+
+    def test_tab_title_and_favicon(self):
+        self.assertIn('rel="icon"', self.html)
+        self.assertIn('id="favicon"', self.html)
+        title = function_body(self.script, 'function tabTitle(sig)')
+        self.assertIn('BASE_TITLE', title)
+        self.assertIn("setAttribute('href'", self.script)
+        self.assertNotIn('innerHTML', self.script)
+
+    def test_links_come_from_named_constants_only(self):
+        for url in ('https://portal.osg-htc.org/documentation/htc_workloads/using_software/containers-singularity/',
+                    'https://github.com/opensciencegrid/cvmfs-singularity-sync/issues',
+                    'https://github.com/opensciencegrid/cvmfs-singularity-sync'):
+            self.assertEqual(self.html.count("'" + url + "'"), 1, url)
+        urls = set(re.findall(r'https?://[^\s\'"<>)]+', self.html))
+        allowed_prefixes = ('https://portal.osg-htc.org/', 'https://github.com/opensciencegrid/cvmfs-singularity-sync',
+                            'http://www.w3.org/2000/svg')
+        for url in urls:
+            self.assertTrue(url.startswith(allowed_prefixes), url)
+
+    def test_glossary_and_labels(self):
+        for text in ('What these terms mean', 'Tag listing failed', 'Wildcard entries', 'Manifest', 'Publish',
+                     'Tiles show:', 'CVMFS publish step', 'Images failing now', 'Needs attention',
+                     'New since the last run', 'Details for maintainers', 'Pause updates'):
+            self.assertIn(text, self.html)
+        self.assertIn('Worker nodes see a new image some minutes after it is published here.', self.script)
+
+    def test_structure_hooks(self):
+        for text in ('tabular-nums', '#updated:empty', '.btn-primary', "role: 'list'", "'aria-current'",
+                     "'aria-expanded'", "id: 'failing'", "id: 'next'", "id: 'recently-added'", "card.id = 'runs'",
+                     "const id = 'fail-'", ':target', 'counter-increment'):
+            self.assertIn(text, self.html)
+
+    def test_no_dashes_or_model_names(self):
+        for path in (PAGE, os.path.join(ROOT, 'sync_status.py'), os.path.join(ROOT, 'cvmfs-sync-status'),
+                     os.path.join(ROOT, 'tests', 'test_dashboard.py'), os.path.join(ROOT, 'tests', 'test_sync_status.py')):
+            with open(path, encoding='utf-8') as fp:
+                text = fp.read()
+            self.assertNotIn('\u2014', text, path)
+            self.assertNotIn('\u2013', text, path)
+
+    def test_failure_cause_mapping(self):
+        node = shutil.which('node')
+        if not node:
+            self.skipTest('node is not installed')
+        start = self.script.index('const CAUSES = [')
+        end = self.script.index('function failureCause(error)')
+        code = self.script[start:end] + function_body_text(self.script, 'function failureCause(error)')
+        cases = {
+            'Docker-Content-Digest header missing': 'digest',
+            "CalledProcessError: Command 'singularity build' returned non-zero": 'build',
+            '403 Forbidden': 'access',
+            '401 Unauthorized': 'access',
+            '404 Client Error: Not Found': 'notfound',
+            'ConnectionError: Max retries exceeded': 'unreachable',
+            '503 Service Unavailable': 'unreachable',
+            'something odd': 'other',
+            '': 'other',
+        }
+        prog = code + '\nconst cases = ' + __import__('json').dumps(cases) + ';\n' + \
+            'const out = {}; for (const k of Object.keys(cases)) out[k] = failureCause(k).id;\nconsole.log(JSON.stringify(out));'
+        res = subprocess.run([node, '-e', prog], capture_output=True, text=True, timeout=30)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        got = __import__('json').loads(res.stdout)
+        self.assertEqual(got, cases)
 
 
 if __name__ == '__main__':

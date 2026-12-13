@@ -7,7 +7,7 @@ Read-only status for cvmfs-singularity-sync.
   cvmfs-sync-status runs            recent runs
   cvmfs-sync-status image NAME      history of one image
   cvmfs-sync-status json            print the status.json snapshot
-  cvmfs-sync-status export          write status.json and push it to S3
+  cvmfs-sync-status export          write status.json and entries.json and push them to S3
 
 Every subcommand except `export` (which prunes old rows once a day) opens the
 database read-only.  See docs/status-interface-design.md.
@@ -28,6 +28,7 @@ import sync_status
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_DASHBOARD = os.path.join(HERE, 'status', 'index.html')
 PRUNE_INTERVAL = 86400
+ENTRIES_FILE = 'entries.json'
 
 OUTCOME_LABELS = {
     'built': 'built',
@@ -101,12 +102,22 @@ def open_db(path):
     return sync_status.connect(path, readonly=True)
 
 
-def snapshot_from(args):
+def snapshot_from(args, entries=False):
+    """The status.json document; with entries=True also the entries.json document, as a pair."""
     conn = open_db(args.db)
     try:
-        return sync_status.build_snapshot(conn, timer_interval=args.timer_interval,
+        snap = sync_status.build_snapshot(conn, timer_interval=args.timer_interval,
                                           check_liveness=not args.no_liveness,
                                           repository=args.repository)
+        if not entries:
+            return snap
+        try:
+            lookup = sync_status.build_entries(conn, repository=args.repository)
+        except Exception as exc:
+            print("Could not build entries.json (status.json is still exported): %s"
+                  % sync_status.sanitize_error(exc), file=sys.stderr)
+            lookup = None
+        return snap, lookup
     finally:
         conn.close()
 
@@ -321,7 +332,20 @@ def cmd_export(args):
         print("cvmfs-sync-status export: error: %s" % exc, file=sys.stderr)
         return 2
     os.makedirs(args.out, exist_ok=True)
-    snap = snapshot_from(args)
+    snap, lookup = snapshot_from(args, entries=True)
+    rc = 0
+    entries_bytes = None
+    if lookup is not None:
+        entries_bytes = (json.dumps(lookup, separators=(',', ':')) + '\n').encode('utf-8')
+        # status.json only points at entries.json when the file was written.
+        snap['entries_url'] = ENTRIES_FILE
+        write_atomic(os.path.join(args.out, ENTRIES_FILE), entries_bytes)
+    else:
+        rc = 1
+        try:
+            os.unlink(os.path.join(args.out, ENTRIES_FILE))
+        except FileNotFoundError:
+            pass
     status_bytes = (json.dumps(snap, separators=(',', ':')) + '\n').encode('utf-8')
     write_atomic(os.path.join(args.out, 'status.json'), status_bytes)
 
@@ -341,20 +365,23 @@ def cmd_export(args):
         except FileNotFoundError:
             pass
 
-    rc = 0
     if args.s3_bucket:
         prefix = args.s3_prefix.strip('/')
         prefix = prefix + '/' if prefix else ''
         client = s3_client(args.s3_endpoint, args.s3_region)
         try:
-            if use_gzip:
-                # mtime=0 keeps the bytes identical for identical content.
-                s3_put(client, args.s3_bucket, prefix + 'status.json', gzip.compress(status_bytes, mtime=0),
-                       'application/json; charset=utf-8', 'no-cache, max-age=0', args.s3_acl,
-                       content_encoding='gzip')
-            else:
-                s3_put(client, args.s3_bucket, prefix + 'status.json', status_bytes,
-                       'application/json; charset=utf-8', 'no-cache, max-age=0', args.s3_acl)
+            # entries.json first, so that a page that sees entries_url in status.json finds the file.
+            for name, body in ((ENTRIES_FILE, entries_bytes), ('status.json', status_bytes)):
+                if body is None:
+                    continue
+                if use_gzip:
+                    # mtime=0 keeps the bytes identical for identical content.
+                    s3_put(client, args.s3_bucket, prefix + name, gzip.compress(body, mtime=0),
+                           'application/json; charset=utf-8', 'no-cache, max-age=0', args.s3_acl,
+                           content_encoding='gzip')
+                else:
+                    s3_put(client, args.s3_bucket, prefix + name, body,
+                           'application/json; charset=utf-8', 'no-cache, max-age=0', args.s3_acl)
             if dashboard is not None and upload_dashboard:
                 # Re-upload the dashboard only when it changes.
                 marker = os.path.join(args.out, '.index.html.uploaded')
@@ -435,7 +462,7 @@ def main(argv=None):
     p.add_argument('name')
     p.add_argument('-n', type=int, default=20)
 
-    p = sub.add_parser('export', help="write status.json (and the dashboard) to a directory and S3")
+    p = sub.add_parser('export', help="write status.json, entries.json (and the dashboard) to a directory and S3")
     p.add_argument('--out', default=env('STATUS_OUT', '/var/lib/cvmfs-singularity-sync/public'),
                    help="local output directory (default: %(default)s)")
     p.add_argument('--dashboard', default=DEFAULT_DASHBOARD,
@@ -451,10 +478,10 @@ def main(argv=None):
     p.add_argument('--s3-acl', default=env('STATUS_S3_ACL'),
                    help="canned ACL such as public-read, if the bucket uses ACLs ($STATUS_S3_ACL)")
     p.add_argument('--gzip', dest='gzip', action='store_true',
-                   help="upload status.json gzip-compressed with Content-Encoding: gzip (default; "
-                        "$STATUS_S3_GZIP=0 turns it off); the local file always stays plain")
+                   help="upload status.json and entries.json gzip-compressed with Content-Encoding: gzip "
+                        "(default; $STATUS_S3_GZIP=0 turns it off); the local files always stay plain")
     p.add_argument('--no-gzip', dest='gzip', action='store_false',
-                   help="upload status.json uncompressed")
+                   help="upload status.json and entries.json uncompressed")
     p.set_defaults(gzip=None)
     p.add_argument('--upload-dashboard', dest='upload_dashboard', action='store_true',
                    help="upload index.html to S3 when it changes (default)")

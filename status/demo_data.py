@@ -257,8 +257,70 @@ def shift_timestamps(conn, offset):
     conn.commit()
 
 
+def add_demo_extras(conn, now):
+    """Two things the plain simulation lacks, so the dashboard can show them.
+
+    An image that started failing in the latest run (a "new failure"), and a list entry added a
+    few minutes ago that no run has checked yet (pending).  Applied after the timeline is
+    shifted to real time; harmless to apply twice.
+    """
+    run = conn.execute("SELECT run_id, state FROM runs ORDER BY run_id DESC LIMIT 1").fetchone()
+    if run is None:
+        return
+    run_id, state = run
+    if not conn.execute("SELECT 1 FROM image_runs WHERE error LIKE '%Service Unavailable%' LIMIT 1").fetchone():
+        row = conn.execute(
+            "SELECT id, image FROM image_runs WHERE run_id = ? AND outcome = 'unchanged' "
+            "AND image NOT LIKE '%:*' AND finished_at IS NOT NULL ORDER BY id LIMIT 1 OFFSET 40",
+            (run_id,)).fetchone()
+        if row is not None:
+            image = row[1]
+            repo, _, tag = image.rpartition(':')
+            path = '/'.join(repo.split('/')[1:])
+            error = ('HTTPError: 503 Server Error: Service Unavailable for url: '
+                     'https://registry-1.docker.io/v2/%s/manifests/%s' % (path, tag))
+            conn.execute("UPDATE image_runs SET outcome = 'failed', error = ?, attempts = 3 WHERE id = ?",
+                         (error, row[0]))
+            if state == 'completed':
+                conn.execute("UPDATE runs SET n_unchanged = n_unchanged - 1, n_failed = n_failed + 1 "
+                             "WHERE run_id = ?", (run_id,))
+    entries = [r[0] for r in conn.execute(
+        "SELECT entry FROM run_entries WHERE run_id = ? ORDER BY idx", (run_id,))]
+    plain = [e for e in entries[-30:] if '*' not in e]
+    if plain:
+        entry = plain[-8] if len(plain) > 8 else plain[-1]
+        registry, namespace, repo, tag = parse_image(entry)
+        image = '%s/%s/%s:%s' % (registry, namespace, repo, tag)
+        conn.execute("DELETE FROM image_runs WHERE image = ?", (image,))
+        conn.execute(
+            "INSERT OR REPLACE INTO entry_first_seen (entry, first_seen_at, first_run_id, baseline, "
+            "first_published_at) VALUES (?, ?, ?, 0, NULL)", (entry, now - 420, run_id))
+    conn.commit()
+
+
+def reanchor(conn, state):
+    """Shift an existing demo database so that "now" is the real current time again.
+
+    The generator leaves the active image 1102 s into its phase (running) or 2 h 1300 s (stuck),
+    and an idle database 35 s after its last run ended.
+    """
+    if state == 'idle':
+        last = conn.execute("SELECT MAX(finished_at) FROM runs WHERE state = 'completed'").fetchone()[0]
+        anchor = last + 35
+    else:
+        started = conn.execute("SELECT phase_started_at FROM image_runs WHERE finished_at IS NULL "
+                               "ORDER BY id DESC LIMIT 1").fetchone()[0]
+        anchor = started + (1102 if state == 'running' else 2 * 3600 + 1300)
+    shift_timestamps(conn, time.time() - anchor)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--extras-only', action='store_true',
+                        help="do not simulate: add the new failure and the pending entry to an existing "
+                             "database made by this script")
+    parser.add_argument('--reanchor', action='store_true',
+                        help="do not simulate: move an existing database's timeline so that now is now")
     parser.add_argument('--db', required=True)
     parser.add_argument('--days', type=int, default=30)
     parser.add_argument('--state', choices=('running', 'idle', 'stuck'), default='running')
@@ -266,6 +328,14 @@ def main():
     parser.add_argument('--images', default=os.path.join(os.path.dirname(HERE), 'docker_images.txt'))
     args = parser.parse_args()
 
+    if args.extras_only or args.reanchor:
+        conn = sync_status.connect(args.db)
+        if args.reanchor:
+            reanchor(conn, args.state)
+        if args.extras_only:
+            add_demo_extras(conn, time.time())
+        conn.close()
+        return
     if os.path.exists(args.db):
         os.unlink(args.db)
     with open(args.images) as fp:
@@ -361,6 +431,7 @@ def main():
     conn = sync_status.connect(args.db)
     sync_status.prune(conn, now=sim_now)
     shift_timestamps(conn, time.time() - sim_now)
+    add_demo_extras(conn, time.time())
     conn.execute('VACUUM')
     conn.close()
     print("Simulated %d runs in %.0fs; current image %s" % (run_no, time.time() - real_start,

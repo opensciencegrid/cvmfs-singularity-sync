@@ -215,6 +215,16 @@ Notes:
 - **`failing`** lists images whose most recent result is a failure and that failed in the latest completed (or current) run, so entries removed from the list drop off.
 - **Sanitising**: image names are already public (`docker_images.txt` is on GitHub, CVMFS paths are world-readable). Error text is reduced to one line of at most 200 characters, with URL query strings, user info, bearer tokens and `token=`/`password=`-style values removed. The list source is included only when it is an `https://` URL. Hostname, PID and filesystem paths are never published.
 
+### 5.1 Additional optional fields and `entries.json`
+
+These additions are optional; a page that does not know them ignores them, and a page that wants them copes with an older exporter that lacks them (the schema number is unchanged).
+
+- `entries_url` (top level): `"entries.json"`, present only when the exporter wrote that file in the same export.
+- `runs[].new_failures`: images that failed in that run but not in the previous completed run (omitted when there is no previous completed run, and for aborted and dry runs). `runs[].expand_failed` and `sync.progress.expand_failed`: tag listings that failed (omitted when zero).
+- `stats.new_entries[].position`: 1-based position of a recently added entry in the latest run's list.
+
+`entries.json` is the lookup file for the page's search field, built from the database in one indexed pass: `{"schema": 1, "generated_at": ..., "entries": [{"e": entry text, "n": position, "w": wildcard?, "t": [{"i": image, "p": CVMFS path, "o": last outcome, "c": last checked, "u": last built or linked, "f": failing since, "x": last error}]}]}`. `f` and `x` appear only while the latest result for the image is a failure. The exporter uploads it before `status.json`, with the same headers and gzip handling. The page fetches it lazily, only when someone searches, and caches it for 5 minutes. With about 590 entries and 1,700 images it is about 369 KB raw and about 34 KB gzipped (a few percent more per 100 images).
+
 ## 6. Presentation
 
 ### 6.1 CLI on the node
