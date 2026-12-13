@@ -70,6 +70,39 @@ class DashboardPageTest(unittest.TestCase):
         self.assertIn('content="status.json"', tags[0])
         self.assertIn("new URL((meta && meta.content) || 'status.json', location.href)", self.html)
 
+    def test_null_results_are_not_appended_as_text(self):
+        # DOM append() turns null into the text "null" (h() skips nulls, append() does not), so a
+        # call to a function that can return null must not be a bare argument of append().
+        script = script_of(self.html)
+        nullable = {m.group(1) for m in re.finditer(r'\nfunction (\w+)\(', script)
+                    if 'return null' in function_body(script, 'function %s(' % m.group(1))}
+        self.assertIn('timeAxis', nullable)
+        for m in re.finditer(r'\b(%s)\(' % '|'.join(sorted(nullable)), script):
+            # The innermost parenthesis that is still open at the call.
+            depth, i = 0, m.start() - 1
+            while i >= 0:
+                if script[i] == ')':
+                    depth += 1
+                elif script[i] == '(':
+                    if depth == 0:
+                        break
+                    depth -= 1
+                i -= 1
+            if i < 0 or not re.search(r'\.(append|prepend|replaceChildren|before|after)$', script[:i]):
+                continue
+            # The end of the call, and what follows it.
+            depth, j = 0, m.end() - 1
+            while True:
+                depth += {'(': 1, ')': -1}.get(script[j], 0)
+                j += 1
+                if depth == 0:
+                    break
+            before = script[:m.start()].rstrip()[-1:]
+            after = script[j:].lstrip()[:1]
+            self.assertFalse(before in '(,' and after in ',)',
+                             '%s() can return null and is passed straight to append(): %s'
+                             % (m.group(1), script[m.start():j]))
+
     def test_no_html_injection_apis(self):
         for banned in ('innerHTML', 'outerHTML', 'insertAdjacentHTML', 'document.write'):
             self.assertNotIn(banned, self.html)
