@@ -6,7 +6,7 @@ Status: in progress. Follows `docs/status-interface-design.md` (implemented in c
 
 Today `cvmfs-sync-status export` uploads both `index.html` and `status.json` to S3 and the page fetches `status.json` from its own directory. The new arrangement:
 
-- The page (`status/index.html`) is published by GitHub Actions to GitHub Pages, for example `https://opensciencegrid.github.io/cvmfs-singularity-sync/`.
+- The page (`status/index.html`) is published by GitHub Actions to GitHub Pages, for example `https://osg-htc.org/cvmfs-singularity-sync/`.
 - The browser fetches `status.json` directly from the S3 bucket, which is a different origin, so the bucket needs a CORS rule.
 - The sync node keeps pushing only `status.json` to S3. Nothing changes about the node's network exposure.
 
@@ -67,7 +67,7 @@ New file `status-s3-cors.json`, applied once with `aws s3api put-bucket-cors --b
 {
   "CORSRules": [
     {
-      "AllowedOrigins": ["https://opensciencegrid.github.io"],
+      "AllowedOrigins": ["https://osg-htc.org"],
       "AllowedMethods": ["GET", "HEAD"],
       "AllowedHeaders": ["*"],
       "ExposeHeaders": ["ETag"],
@@ -145,7 +145,7 @@ Owns: `cvmfs-sync-status`, `status-s3.env.example`, new `status-s3-cors.json`, `
    - `--no-dashboard-upload` and the environment variable leave no `index.html` key;
    - the default still uploads `index.html`;
    - a bad boolean value fails clearly;
-   - `status-s3-cors.json` parses and allows `GET` from `https://opensciencegrid.github.io`.
+   - `status-s3-cors.json` parses and allows `GET` from `https://osg-htc.org`.
 
 ### Workstream C: Pages build, workflow and docs
 
