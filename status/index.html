@@ -374,6 +374,21 @@
   .pub-done { margin-top: 8px; color: var(--ink-2); font-size: var(--fs-2); display: flex; flex-wrap: wrap; gap: 2px 6px; }
   .pub-done ol { display: contents; list-style: none; }
   .pub-done li { white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .pub-rate, .pub-io { margin-top: 4px; color: var(--ink-2); font-size: var(--fs-2); font-variant-numeric: tabular-nums; }
+  .pub-rate > span + span::before { content: "·"; margin: 0 7px; color: var(--baseline); }
+  .pub-io { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+  .io-chip { flex: none; width: 26px; height: 8px; border-radius: 999px; background: var(--track); }
+  .io-chip[data-moving="1"] { background-color: var(--series-1); }
+  /* While the count (or the I/O) went up in the last few minutes: a slow moving stripe. */
+  .meter > div[data-moving="1"], .io-chip[data-moving="1"] {
+    background-image: linear-gradient(135deg, rgba(255,255,255,.3) 25%, transparent 25%, transparent 50%, rgba(255,255,255,.3) 50%, rgba(255,255,255,.3) 75%, transparent 75%, transparent);
+    background-size: 16px 16px; animation: moving-stripe 1.6s linear infinite;
+  }
+  @keyframes moving-stripe { from { background-position: 0 0; } to { background-position: 16px 0; } }
+  @media (prefers-reduced-motion: reduce) {
+    .meter > div[data-moving="1"], .io-chip[data-moving="1"] { animation: none; background-image: none; }
+  }
+  .alert.info { background: var(--wash); }
   .gc-prev { margin: 8px 0 0; font-variant-numeric: tabular-nums; }
   .gc-why { margin: 6px 0 0; color: var(--ink-2); font-size: var(--fs-2); max-width: 90ch; }
   .pub.gc .ta { margin-top: 12px; }
@@ -720,6 +735,12 @@ const GC_NO_HISTORY_S = 12 * 3600;
 // A publish that has printed nothing for this long says so, as information only: garbage
 // collection and catalog commits can be quiet for a long time, so silence is no alarm.
 const PUBLISH_QUIET_S = 300;
+// The publish "moved recently" when its item count (or, in a silent stage, its I/O) went up within
+// this long of the page's clock: then the bar shows a moving stripe. Recent movement, not a rate,
+// is the trigger: an image can have a handful of items or 64,000, so no fixed rate fits them all.
+const MOVING_RECENT_S = 180;
+// A phase past its threshold is flagged only after this long without movement (STUCK_QUIET_SECONDS).
+const STUCK_QUIET_S = 15 * 60;
 // Below this many items a progress bar says nothing (the count moves in steps of 100).
 const PUBLISH_BAR_MIN_ITEMS = 1000;
 const LINKED_NOTE = 'Linked: the content was already in CVMFS, often under another tag, so only the link was created or changed.';
@@ -1133,6 +1154,8 @@ function currentSignal() {
   }
   if (sync.state === 'running' || sync.state === 'cleanup') {
     if (sync.possibly_stuck) return { key: 'stuck', cls: 'warning', label: 'Possibly stuck', prefix: 'Possibly stuck', color: '--warning' };
+    // Past the threshold but still moving: running, only slower than usual.
+    if (sync.slow) return { key: 'slow', cls: 'good', pulse: true, color: '--good', label: 'Running · slower than usual', prefix: '' };
     return { key: sync.state, cls: 'good', pulse: true, color: '--good',
       label: sync.state === 'cleanup' ? 'Running · cleanup' : 'Running', prefix: '' };
   }
@@ -1235,6 +1258,65 @@ function publishItems(pub) {
   return done ? { frac: null, text: 'about ' + fmtNum(done) + ' items processed so far' } : null;
 }
 
+function movedRecently(iso) {
+  const t = ts(iso);
+  return t !== null && !isStale() && now() - t < MOVING_RECENT_S;
+}
+
+function windowText(sec) {
+  if (sec >= 3540) return 'the last hour';
+  return 'the last ' + Math.max(1, Math.round(sec / 60)) + ' min';
+}
+
+// "Processed 4,300 items in the last hour (about 72 a minute)", from current.publish.recent.
+function rateText(recent) {
+  if (!recent || recent.items === undefined || recent.items === null || !recent.window_s) return null;
+  let text = 'Processed ' + fmtNum(recent.items) + (recent.items === 1 ? ' item' : ' items') + ' in ' + windowText(recent.window_s);
+  if (typeof recent.items_per_min === 'number') {
+    text += recent.items_per_min >= 0.5 ? ' (about ' + fmtNum(Math.round(recent.items_per_min)) + ' a minute)' : ' (less than 1 a minute)';
+  }
+  return text;
+}
+
+// "cvmfs_server read and wrote 1.2 GB in the last 10 min": the I/O of cvmfs_server and everything
+// it started, for stages that print nothing.
+function ioText(recent) {
+  if (!recent || typeof recent.io_bytes !== 'number' || !recent.io_window_s) return null;
+  return 'cvmfs_server read and wrote ' + (recent.io_bytes ? fmtBytes(recent.io_bytes) : 'nothing') + ' in ' + windowText(recent.io_window_s);
+}
+
+// The rate line under the bar, with the time left at that rate counted down from the export.
+function rateLine(recent) {
+  const text = rateText(recent);
+  if (!text) return null;
+  const line = h('div', { class: 'pub-rate' }, h('span', { text: text }));
+  if (typeof recent.eta_s === 'number' && snap) {
+    const gen = ts(snap.generated_at);
+    line.append(liveFn(el => {
+      const left = recent.eta_s - (now() - gen);
+      const t = left >= 60 ? fmtAbout(left) + ' left at this rate' : 'almost done at this rate';
+      if (el.textContent !== t) el.textContent = t;
+    }));
+  }
+  return line;
+}
+
+// The I/O line, with a small chip that moves while the I/O went up recently.
+function ioLine(recent) {
+  const text = ioText(recent);
+  if (!text) return null;
+  return h('div', { class: 'pub-io' },
+    liveFn(el => { const m = movedRecently(recent.io_changed_at) ? '1' : '0'; if (el.dataset.moving !== m) el.dataset.moving = m; },
+      'i', { class: 'io-chip', 'aria-hidden': 'true' }),
+    h('span', { text: text }));
+}
+
+// The filled part of the progress bar: a moving stripe while the count went up recently.
+function meterFill(frac, changedAt) {
+  return liveFn(el => { const m = movedRecently(changedAt) ? '1' : '0'; if (el.dataset.moving !== m) el.dataset.moving = m; },
+    'div', { style: 'width:' + (frac * 100).toFixed(1) + '%' });
+}
+
 // The publish in progress (current.publish): the stage, time in it, the last output, the items
 // processed and the stages already done. Nothing here is a live region: the ticking times are
 // never announced, and the block is rebuilt (and so read again) only when the data changes.
@@ -1257,9 +1339,12 @@ function publishBlock(pub, cur) {
         })) : null)),
     items && items.frac !== null ? h('div', { class: 'meter', role: 'progressbar', 'aria-label': 'Items processed by the publish',
         'aria-valuetext': items.text, 'aria-valuenow': Math.round(items.frac * 100), 'aria-valuemin': 0, 'aria-valuemax': 100 },
-      h('div', { style: 'width:' + (items.frac * 100).toFixed(1) + '%' })) : null,
+      meterFill(items.frac, pub.recent && pub.recent.items_changed_at)) : null,
     items ? h('div', { class: 'pub-items', text: items.text }) : null,
-    quietFrom !== null ? liveFn(el => {
+    pub.stage === 'processing' ? rateLine(pub.recent) : null,
+    pub.stage !== 'processing' ? ioLine(pub.recent) : null,
+    // Once the exporter says nothing has moved past the threshold, the reassurance would contradict it.
+    quietFrom !== null && !(cur && cur.possibly_stuck && cur.quiet_s >= 0) ? liveFn(el => {
       const d = now() - quietFrom;
       const text = d >= PUBLISH_QUIET_S ? 'Quiet for a while. That alone is not a problem: garbage collection and some other stages print nothing for a long time.' : '';
       if (el.textContent !== text) el.textContent = text;
@@ -1320,14 +1405,17 @@ function gcAxis(cur, start, gc) {
   const state = h('span', { class: 'ta-state' });
   const root = liveFn(el => {
     const elapsed = Math.max(0, now() - start);
-    const level = cur.possibly_stuck || elapsed >= limit ? 'critical' : last && elapsed >= 1.5 * last ? 'warning' : 'ok';
+    // Past the threshold but still moving (current.slow) is amber, not the stuck red.
+    const level = cur.possibly_stuck ? 'critical' : elapsed >= limit ? (cur.slow ? 'warning' : 'critical')
+      : last && elapsed >= 1.5 * last ? 'warning' : 'ok';
     nowMark.style.left = Math.min(100, elapsed / limit * 100).toFixed(2) + '%';
     if (el.dataset.level !== level) el.dataset.level = level;
     // An older exporter sends no gc object: then nothing is known about earlier collections.
     const text = 'garbage collection running ' + fmtDur(elapsed, true) +
       (last ? '; the last full one took ' + fmtDur(last, true) : snap && snap.gc ? '; no full collection on record' : '');
     if (sentence.textContent !== text) { sentence.textContent = text; el.setAttribute('aria-label', text); }
-    const note = level === 'critical' ? 'at the stuck threshold' : level === 'warning' ? 'longer than last time' : '';
+    const note = level === 'critical' ? 'at the stuck threshold'
+      : level === 'warning' ? (elapsed >= limit ? 'past the threshold, still moving' : 'longer than last time') : '';
     if (state.textContent !== note) state.textContent = note;
   }, 'div', { class: 'ta', role: 'img' });
   root.append(
@@ -1370,6 +1458,7 @@ function gcBlock(pub, cur) {
         phase && pub.stage_started_at ? h('span', null, live('since', pub.stage_started_at), ' in this phase') : null,
         start !== null ? h('span', null, live('since', isoOf(start)), ' in garbage collection') : null)),
     axis || '',
+    ioLine(pub.recent) || '',
     previous.length ? h('p', { class: 'gc-prev' }, ...previous, '.') : '',
     h('p', { class: 'gc-why', text: gcWhyText(gc) }),
     done.length ? h('div', { class: 'pub-done' }, h('span', { text: 'Done:' }),
@@ -2498,8 +2587,39 @@ function runsCard() {
 // ---------------------------------------------------------------- needs attention
 
 function alertItem(level, ...content) {
-  return h('li', { class: 'alert' + (level === 'critical' ? ' critical' : '') },
-    h('span', { class: 'icon', 'aria-hidden': 'true', text: '⚠' }), h('div', { class: 'body' }, ...content));
+  return h('li', { class: 'alert' + (level === 'critical' ? ' critical' : level === 'info' ? ' info' : '') },
+    h('span', { class: 'icon', 'aria-hidden': 'true', text: level === 'info' ? 'ℹ' : '⚠' }), h('div', { class: 'body' }, ...content));
+}
+
+// "No progress for 25 min.": how long nothing has moved, when the exporter knows (last_movement_at).
+function quietNote(cur) {
+  const pub = cur && cur.publish;
+  const t = ts(pub && pub.last_movement_at);
+  if (t === null || !(cur.quiet_s >= 0)) return null;
+  return liveFn(el => {
+    const text = 'No progress (no output, items or I/O) for ' + fmtDur(Math.max(0, now() - t), true) + '. ';
+    if (el.textContent !== text) el.textContent = text;
+  });
+}
+
+// What moved, for the slow note: the items, the I/O, or the output.
+function slowDetail(cur) {
+  const pub = cur.publish || {};
+  const recent = pub.recent || {};
+  const reason = cur.slow && cur.slow.reason;
+  if (reason === 'items' && recent.items !== undefined && recent.window_s) {
+    return fmtNum(recent.items) + ' items in ' + windowText(recent.window_s) + '.';
+  }
+  if (reason === 'io' && ioText(recent)) return ioText(recent) + '.';
+  const t = ts(cur.slow && cur.slow.last_movement_at);
+  return t !== null ? 'the last sign of progress was ' + fmtDur(Math.max(0, now() - t), true) + ' ago.' : 'it is still making progress.';
+}
+
+// Past the threshold but still moving: information, not an alarm.
+function slowItem(cur) {
+  return alertItem('info', h('strong', { text: 'Taking longer than usual but still moving: ' }), slowDetail(cur) + ' ',
+    'The ' + (cur.stuck_basis === 'gc' ? 'garbage collection' : 'current phase') + ' has passed its alert threshold (' +
+    fmtDur(cur.stuck_threshold_s) + '), so it would be flagged as possibly stuck if nothing moved for ' + Math.round(STUCK_QUIET_S / 60) + ' min.');
 }
 
 const NODE_HINT = 'On the node: cvmfs-sync-status show, then journalctl -u cvmfs-singularity-sync.';
@@ -2524,7 +2644,7 @@ function gcStuckText(cur, gc) {
 function gcStuckItem(cur) {
   const gc = (snap && snap.gc) || {};
   return alertItem('warning',
-    h('strong', { text: 'Garbage collection may be stuck. ' }), gcStuckText(cur, gc),
+    h('strong', { text: 'Garbage collection may be stuck. ' }), quietNote(cur), gcStuckText(cur, gc),
     'On the node: ', h('code', { text: "pgrep -af 'swissknife.* gc'" }), ' shows whether it is running; read ',
     h('code', { text: '/proc/<pid>/io' }), ' twice a minute apart (growing read_bytes means it is working); ',
     h('code', { text: "journalctl -u cvmfs-singularity-sync | grep -- '-->'" }), ' lists the phases it has reached.');
@@ -2537,11 +2657,14 @@ function attentionItems() {
   const items = [];
   const cur = snap.current;
   const inGc = !!(cur && cur.publish && isGcStage(cur.publish.stage));
-  if ((sync.state === 'running' || sync.state === 'cleanup') && sync.possibly_stuck && inGc) {
+  const active = sync.state === 'running' || sync.state === 'cleanup';
+  if (active && sync.possibly_stuck && inGc) {
     items.push(gcStuckItem(cur));
-  } else if ((sync.state === 'running' || sync.state === 'cleanup') && sync.possibly_stuck) {
+  } else if (active && !sync.possibly_stuck && sync.slow && cur && cur.slow) {
+    items.push(slowItem(cur));
+  } else if (active && sync.possibly_stuck) {
     items.push(alertItem('warning',
-      h('strong', { text: 'Possibly stuck. ' }),
+      h('strong', { text: 'Possibly stuck. ' }), quietNote(cur),
       'The current phase' + (cur && cur.image ? ' of ' + shortImage(cur.image) : '') + ' has run longer than ' +
       fmtDur(cur && cur.stuck_threshold_s) + ', the alert threshold (the larger of 2 hours and 3× the last build). ',
       'Builds have no time limit, so the rest of the list waits until this one ends. ', nodeHint()));
@@ -2588,7 +2711,7 @@ function attentionRow() {
 // built with live()/liveFn(), whose text and the attributes the tick maintains are left out, and
 // a chart slot stands for its data (data-sig). The open attribute of a details element is reader
 // state, not content.
-const TICKED_ATTRS = ['style', 'hidden', 'aria-label', 'data-level'];
+const TICKED_ATTRS = ['style', 'hidden', 'aria-label', 'data-level', 'data-moving'];
 
 function fingerprint(node) {
   if (node.nodeType === 3) return node.nodeValue;

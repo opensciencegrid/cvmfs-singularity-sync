@@ -35,7 +35,13 @@ DAY = 86400
 #   gc-sweeping  sweeping, after hours of marking
 #   gc-stuck     marking for longer than twice the last collection
 #   gc-old       a sync that runs older code: one gc stage for the whole collection
-GC_STATES = ('gc-marking', 'gc-first', 'gc-sweeping', 'gc-stuck', 'gc-old')
+#   gc-io        marking for longer than twice the last collection, but its I/O keeps going up:
+#                slow, not stuck
+GC_STATES = ('gc-marking', 'gc-first', 'gc-sweeping', 'gc-stuck', 'gc-old', 'gc-io')
+# A build whose publish has been processing changes for more than 2 hours (the threshold):
+#   slow   the item count still goes up (about 72 a minute): slower than usual, still moving
+#   quiet  the count and the output stopped 40 minutes ago: possibly stuck
+PROGRESS_STATES = ('slow', 'quiet')
 MUTABLE_TAGS = {'latest', 'stable', 'testing', 'unstable', 'devel', 'nightly', 'main',
                 'master', 'dev', 'edge', 'base', 'latest-base'}
 SOURCE = 'https://raw.githubusercontent.com/opensciencegrid/cvmfs-singularity-sync/master/docker_images.txt'
@@ -316,6 +322,11 @@ def shift_timestamps(conn, offset):
     }
     if 'pub_stage_started_at' in sync_status._table_columns(conn, 'runs'):
         columns['runs'] += ('pub_stage_started_at', 'pub_last_output_at')
+    if 'pub_items_changed_at' in sync_status._table_columns(conn, 'runs'):
+        columns['runs'] += ('pub_items_changed_at', 'pub_io_changed_at')
+        columns['image_runs'] += ('pub_items_changed_at', 'pub_io_changed_at')
+    if sync_status._has_table(conn, 'publish_samples'):
+        columns['publish_samples'] = ('t',)
     for table, cols in columns.items():
         sets = ', '.join('%s = %s + ?' % (c, c) for c in cols)
         conn.execute('UPDATE %s SET %s' % (table, sets), (offset,) * len(cols))
@@ -420,7 +431,7 @@ def main():
     parser.add_argument('--db', required=True)
     parser.add_argument('--days', type=int, default=30)
     parser.add_argument('--state', choices=('running', 'idle', 'stuck', 'publish', 'build-publish', 'cleanup')
-                        + GC_STATES, default='running')
+                        + GC_STATES + PROGRESS_STATES, default='running')
     parser.add_argument('--daily-gc', action='store_true',
                         help="simulate a daily garbage collection of a few hours (implied by the gc-* states)")
     parser.add_argument('--gc-dir',
@@ -597,14 +608,43 @@ def main():
                 else:
                     clock.advance(1.6)
                     rec.publish_stage('gc_marking')
-                    if args.state == 'gc-stuck' and last:
+                    if args.state in ('gc-stuck', 'gc-io') and last:
                         elapsed = 2 * last[0] + 40 * 60
                     elif args.state == 'gc-first':
                         elapsed = 3 * 3600 + 27 * 60
                     else:
                         elapsed = 80 * 60
                 rec.publish_progress(64500, clock.t, force=True)
-                sim_now = clock.t + elapsed
+                if args.state == 'gc-io':
+                    # cvmfs_server prints nothing while marking, but reads catalogs all the time.
+                    marked_at, moved = clock.t, 0
+                    for _ in range(int(elapsed // 60)):
+                        clock.advance(60)
+                        moved += int(rng.uniform(150e6, 230e6))
+                        rec.publish_progress(64500, marked_at, force=True, io_bytes=moved)
+                    sim_now = clock.t + 20
+                else:
+                    sim_now = clock.t + elapsed
+            elif args.state in PROGRESS_STATES:
+                # A big build whose publish has been processing changes for over 2 hours.
+                rec.info(image_hash='%064x' % rng.getrandbits(256), compressed_bytes=7340212331)
+                rec.phase('build')
+                clock.advance(2290)
+                rec.phase_done()
+                rec.info(items_total=10230)
+                rec.note('relinked')
+                rec.note('built')
+                rec.phase('publish')
+                rec.publish_stage('starting')
+                clock.advance(2.1)
+                rec.publish_stage('processing')
+                items = 0.0
+                minutes = 130 if args.state == 'slow' else 112
+                for _ in range(minutes * 2):
+                    clock.advance(30)
+                    items += rng.uniform(25, 47)        # about 72 a minute
+                    rec.publish_progress(int(items) // 100 * 100, clock.t - rng.uniform(0, 4), force=True)
+                sim_now = clock.t + (20 if args.state == 'slow' else 40 * 60)
             elif args.state == 'build-publish':
                 # A new build, now publishing: about a quarter of its items processed.
                 rec.info(image_hash='%064x' % rng.getrandbits(256), compressed_bytes=3870211433)
