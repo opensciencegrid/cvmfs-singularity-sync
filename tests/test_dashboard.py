@@ -1184,3 +1184,92 @@ class DashboardProgressTest(unittest.TestCase):
         self.assertIn('animation: moving-stripe', self.css)
         reduced = self.css[self.css.index('@media (prefers-reduced-motion: reduce) {\n    .meter'):]
         self.assertIn('animation: none; background-image: none;', reduced[:300])
+
+
+class DashboardSlowestPublishesTest(unittest.TestCase):
+    """The "Slowest publishes" History card: its text helpers (run in node) and the wiring,
+    including the fallback to "Slowest builds" for an exporter that does not send the publishes."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.html = read_page()
+        cls.script = script_of(cls.html)
+        cls.css = css_of(cls.html)
+
+    def run_node(self, body):
+        node = shutil.which('node')
+        if not node:
+            self.skipTest('node is not installed')
+        s = self.script
+
+        def block(start):
+            begin = s.index(start)
+            return s[begin:s.index(';\n', begin) + 1]
+
+        parts = [
+            'const snap = { repository: "repo.example" };',
+            block('const NONE ='),
+            block('const nf ='),
+            block('const fmtNum ='),
+            block('const OUTCOME ='),
+            function_body_text(s, 'function fmtDur(sec, short)'),
+            function_body_text(s, 'function fmtBytes(n)'),
+            function_body_text(s, 'function fmtWhen(iso)'),
+            function_body_text(s, 'function shortImage(img)'),
+            function_body_text(s, 'function cvmfsPath(img)'),
+            function_body_text(s, 'function imageTitle(img)'),
+            function_body_text(s, 'function slowPublishSub(r)'),
+            function_body_text(s, 'function slowPublishTitle(r)'),
+        ]
+        res = subprocess.run([node, '-e', '\n'.join(parts) + '\n' + body], stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, universal_newlines=True, timeout=30)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return __import__('json').loads(res.stdout)
+
+    def test_texts(self):
+        out = self.run_node("""
+          const img = 'registry.hub.docker.com/org/big:1';
+          const built = { image: img, outcome: 'built', publish_s: 3432, gc_s: 13327, finished_at: '2026-12-12T15:04:00Z',
+                          compressed_bytes: 3870211433, items_total: 48217 };
+          const linked = { image: img, outcome: 'relinked', publish_s: 2830, finished_at: '2026-12-12T15:04:00Z',
+                           compressed_bytes: 1268417531 };
+          const bare = { image: img, outcome: 'built', publish_s: 20, finished_at: '2026-12-12T15:04:00Z' };
+          console.log(JSON.stringify({
+            sub: [built, linked, bare].map(slowPublishSub),
+            title: [built, linked, bare].map(slowPublishTitle),
+          }));""")
+        self.assertEqual(out['sub'], ['48,217 items · 3.9 GB compressed · plus 3h 42m of garbage collection',
+                                      '1.3 GB compressed', ''])
+        built, linked, bare = out['title']
+        self.assertTrue(built.startswith('registry.hub.docker.com/org/big:1\n/cvmfs/repo.example/org/big:1\nBuilt, published '))
+        self.assertIn('(2026-12-12 15:04:00 UTC)', built)
+        self.assertTrue(built.endswith('\nThe publish took 4h 39m in all, 3h 42m of it garbage collection.'))
+        self.assertIn('\nLinked, published ', linked)
+        self.assertNotIn('garbage collection', linked)
+        self.assertNotIn('garbage collection', bare)
+
+    def test_wiring(self):
+        s = self.script
+        # New data gets the new card; an exporter from before it sends only the slowest builds.
+        dispatch = function_body(s, 'function slowestCard()')
+        self.assertIn('Array.isArray(rows) ? slowestPublishesCard(rows) : slowestBuildsCard()', dispatch)
+        card = function_body(s, 'function slowestPublishesCard(rows)')
+        self.assertIn("'Slowest publishes', 'last 7 days'", card)
+        self.assertIn("'No publishes in the last 7 days.'", card)
+        self.assertIn("'data-search': haystack(r.image)", card)
+        self.assertIn('filterEmpty()', card)
+        self.assertIn("card.setAttribute('data-filter-card', '')", card)
+        self.assertIn("r.outcome === 'relinked'", card)
+        self.assertIn('title: LINKED_NOTE, text: OUTCOME.relinked', card)
+        self.assertIn('rows.some(r => r.gc_s)', card)
+        self.assertIn('SLOW_GC_NOTE', card)
+        note = s[s.index('const SLOW_GC_NOTE'):s.index('\n', s.index('const SLOW_GC_NOTE'))]
+        self.assertIn('garbage collection', note)
+        # The card from before, unchanged, for old data.
+        old = function_body(s, 'function slowestBuildsCard()')
+        self.assertIn("'Slowest builds', 'last 7 days'", old)
+        self.assertIn('snap.stats.slowest_builds_7d', old)
+        self.assertIn("'No builds in the last 7 days.'", old)
+        # Linked bars take the Linked colour of the charts; the second line is quiet text.
+        self.assertIn('.barlist .bar > div.linked { background: var(--series-2); }', self.css)
+        self.assertIn('.barlist .sub {', self.css)

@@ -547,6 +547,10 @@
   .barlist .bar { display: flex; align-items: center; gap: 8px; }
   .barlist .bar > div { height: 8px; border-radius: 0 4px 4px 0; background: var(--series-1); min-width: 2px; }
   .barlist .bar > span { font-size: var(--fs-2); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .barlist .bar > div.linked { background: var(--series-2); }
+  .barlist .name-line { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+  .barlist .name-line .name { min-width: 0; }
+  .barlist .sub { font-size: var(--fs-2); color: var(--ink-2); }
 
   .state-badge { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
   .state-badge .sub-n { color: var(--ink-2); font-size: var(--fs-2); }
@@ -2493,7 +2497,56 @@ function tableView(days, key, today) {
         h('td', { class: 'r num', text: d.runs }), h('td', { class: 'r num', text: fmtDur(d.run_p50_s) })))))));
 }
 
+// The slowest publishes of the last 7 days (stats.slowest_publishes_7d). An exporter from before
+// that field sends only the slowest builds: those get the card they had.
 function slowestCard() {
+  const rows = snap.stats.slowest_publishes_7d;
+  return Array.isArray(rows) ? slowestPublishesCard(rows) : slowestBuildsCard();
+}
+
+const SLOW_GC_NOTE = 'Times leave out garbage collection, repository maintenance that CVMFS runs inside a publish about once a day.';
+
+// The quiet line under a slow publish: what explains its time.
+function slowPublishSub(r) {
+  const parts = [];
+  if (r.items_total) parts.push(fmtNum(r.items_total) + ' items');
+  if (r.compressed_bytes) parts.push(fmtBytes(r.compressed_bytes) + ' compressed');
+  if (r.gc_s) parts.push('plus ' + fmtDur(r.gc_s) + ' of garbage collection');
+  return parts.join(' · ');
+}
+
+function slowPublishTitle(r) {
+  const lines = [imageTitle(r.image), (OUTCOME[r.outcome] || r.outcome) + ', published ' + fmtWhen(r.finished_at)];
+  if (r.gc_s) lines.push('The publish took ' + fmtDur(r.publish_s + r.gc_s) + ' in all, ' + fmtDur(r.gc_s) + ' of it garbage collection.');
+  return lines.join('\n');
+}
+
+// Ranked by the image's own publish time: garbage collection is left out, and noted on its row.
+function slowestPublishesCard(rows) {
+  const body = [];
+  if (!rows.length) body.push(h('div', { class: 'empty', text: 'No publishes in the last 7 days.' }));
+  else {
+    const max = Math.max(1, ...rows.map(r => r.publish_s || 0));
+    body.push(h('div', { class: 'barlist' }, rows.map(r => {
+      const linked = r.outcome === 'relinked';
+      const sub = slowPublishSub(r);
+      return h('div', { class: 'row', 'data-search': haystack(r.image) },
+        h('div', { class: 'name-line' },
+          h('div', { class: 'name', title: slowPublishTitle(r), text: shortImage(r.image) }),
+          linked ? h('span', { class: 'tag-chip', title: LINKED_NOTE, text: OUTCOME.relinked }) : null),
+        // In proportion within the room the time label leaves.
+        h('div', { class: 'bar' }, h('div', { class: linked ? 'linked' : null, style: 'width:calc((100% - 70px) * ' + ((r.publish_s || 0) / max).toFixed(3) + ')' }),
+          h('span', { text: fmtDur(r.publish_s) })),
+        sub ? h('div', { class: 'sub', text: sub }) : null);
+    })), filterEmpty());
+    if (rows.some(r => r.gc_s)) body.push(h('div', { class: 'small muted', style: 'margin-top:8px', text: SLOW_GC_NOTE }));
+  }
+  const card = histCard('slowest', 'span-6', 'Slowest publishes', 'last 7 days', ...body);
+  card.setAttribute('data-filter-card', '');
+  return card;
+}
+
+function slowestBuildsCard() {
   const rows = snap.stats.slowest_builds_7d || [];
   const body = [];
   if (!rows.length) body.push(h('div', { class: 'empty', text: 'No builds in the last 7 days.' }));
