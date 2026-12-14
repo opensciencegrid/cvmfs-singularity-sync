@@ -29,8 +29,8 @@ const { chromium } = require('playwright');
   const cases = JSON.parse(casesJson);
   const browser = await chromium.launch();
   const out = {};
-  for (const [name, motion] of cases) {
-    const ctx = await browser.newContext({ reducedMotion: motion });
+  for (const [name, motion, width] of cases) {
+    const ctx = await browser.newContext(Object.assign({ reducedMotion: motion }, width ? { viewport: { width, height: 800 } } : {}));
     const page = await ctx.newPage();
     const errors = [];
     page.on('pageerror', e => errors.push(String(e)));
@@ -38,11 +38,33 @@ const { chromium } = require('playwright');
     await page.goto(base + '/' + name + '/index.html');
     await page.waitForSelector('[data-row="top"]', { timeout: 15000 });
     await page.waitForTimeout(300);
-    out[name + '/' + motion] = await page.evaluate(() => {
+    const key = name + '/' + motion + (width ? '/' + width : '');
+    out[key] = await page.evaluate(() => {
       const q = sel => document.querySelector(sel);
       const fill = q('.pub .meter > div');
       const chip = q('.io-chip');
+      // The History card of the slowest publishes (or, for old data, builds).
+      const head = [...document.querySelectorAll('.card h3')].find(e => e.textContent.startsWith('Slowest'));
+      const card = head && head.closest('.card');
+      const text = (el, sel) => { const e = el.querySelector(sel); return e ? e.textContent : null; };
+      const slowest = card && {
+        title: head.textContent,
+        tag: card.tagName.toLowerCase(),
+        aside: text(card, '.aside'),
+        empty: text(card, '.empty:not(.filter-empty)'),
+        note: text(card, '.small.muted'),
+        rows: [...card.querySelectorAll('.barlist .row')].map(r => ({
+          name: text(r, '.name'),
+          title: r.querySelector('.name').getAttribute('title'),
+          chip: text(r, '.tag-chip'),
+          time: text(r, '.bar > span'),
+          sub: text(r, '.sub'),
+          bar: getComputedStyle(r.querySelector('.bar > div')).backgroundColor,
+          width: r.querySelector('.bar > div').getBoundingClientRect().width,
+        })),
+      };
       return {
+        slowest,
         pill: (q('#state-pill .pill-label') || {}).textContent || null,
         attention: (q('[data-row="attention"]') || {}).textContent || '',
         info: !!q('.alert.info'),
@@ -55,7 +77,7 @@ const { chromium } = require('playwright');
         live: document.querySelectorAll('.pub [aria-live]').length,
       };
     });
-    out[name + '/' + motion].errors = errors;
+    out[key].errors = errors;
     await ctx.close();
   }
   await browser.close();
@@ -99,6 +121,12 @@ def strip_new_fields(snap):
     return snap
 
 
+def without_slowest_publishes(snap):
+    """What an exporter from before stats.slowest_publishes_7d wrote."""
+    del snap['stats']['slowest_publishes_7d']
+    return snap
+
+
 @unittest.skipUnless(playwright_node(), 'node with playwright is not installed')
 class DashboardRenderTest(unittest.TestCase):
     @classmethod
@@ -111,6 +139,8 @@ class DashboardRenderTest(unittest.TestCase):
             'gcio': cls.make('gcio'),
             'old': strip_new_fields(cls.make('slow')),
             'oldquiet': strip_new_fields(cls.make('quiet')),
+            'publishes': cls.make_publishes('publishes'),
+            'oldbuilds': without_slowest_publishes(cls.make_publishes('oldbuilds')),
         }
         for name, snap in cases.items():
             os.mkdir(os.path.join(cls.tmp, name))
@@ -131,7 +161,8 @@ class DashboardRenderTest(unittest.TestCase):
         probe = os.path.join(cls.tmp, 'probe.js')
         with open(probe, 'w') as fp:
             fp.write(PROBE)
-        runs = [[name, 'no-preference'] for name in cases] + [['slow', 'reduce'], ['gcio', 'reduce']]
+        runs = [[name, 'no-preference'] for name in cases] + [['slow', 'reduce'], ['gcio', 'reduce'],
+                                                              ['publishes', 'no-preference', 375]]
         res = subprocess.run([cls.node, probe, base, json.dumps(runs)], stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, universal_newlines=True, timeout=180)
         if res.returncode != 0:
@@ -186,8 +217,48 @@ class DashboardRenderTest(unittest.TestCase):
         finally:
             conn.close()
 
-    def look(self, name, motion='no-preference'):
-        seen = self.seen[name + '/' + motion]
+    @classmethod
+    def make_publishes(cls, name):
+        """A finished run from the real recorder: a slow build, a build whose publish ran a garbage
+        collection, and a relink with a long publish."""
+        db = os.path.join(cls.tmp, name + '.sqlite')
+        clock = Clock(time.time() - 2 * 86400)
+        rec = sync_status.StatusRecorder(db, clock=clock, host='h', pid=1, boot_id='b', log=lambda m: None)
+        rec.start_run('list', ['big/image:latest', 'gcc:latest', 'org/tool:1'])
+
+        def image(name, outcome, stages, build=None, size=None, items=None):
+            rec.image_start(HUB + '/' + name)
+            rec.attempt(1)
+            rec.info(image_hash='sha256:' + name, compressed_bytes=size, items_total=items)
+            if build:
+                rec.phase('build')
+                clock.tick(build)
+                rec.phase_done()
+            rec.note(outcome)
+            rec.phase('publish')
+            for stage, seconds in stages:
+                rec.publish_stage(stage)
+                clock.tick(seconds)
+            rec.publish_done()
+            rec.phase_done()
+            rec.image_end(0)
+        rec.entry(0)
+        image('big/image:latest', 'built', [('processing', 9240)], build=1500, size=7340212331, items=10230)
+        rec.entry(1)
+        image('library/gcc:latest', 'built', [('processing', 3400), ('gc', 2), ('gc_marking', 3 * 3600),
+                                               ('gc_sweeping', 2400), ('gc_finishing', 125), ('remounting', 30)],
+              build=640, size=961994466, items=64547)
+        rec.entry(2)
+        image('org/tool:1', 'relinked', [('processing', 2830)], size=1268417531)
+        rec.finish_run(0)
+        conn = sync_status.connect(db, readonly=True)
+        try:
+            return sync_status.build_snapshot(conn, now=time.time(), check_liveness=False)
+        finally:
+            conn.close()
+
+    def look(self, name, motion='no-preference', width=None):
+        seen = self.seen[name + '/' + motion + ('/%d' % width if width else '')]
         self.assertEqual(seen['errors'], [])
         self.assertEqual(seen['live'], 0)
         return seen
@@ -241,6 +312,47 @@ class DashboardRenderTest(unittest.TestCase):
         old = self.look('oldquiet')
         self.assertEqual(old['pill'], 'Possibly stuck')
         self.assertNotIn('No progress', old['attention'])
+
+    def test_slowest_publishes(self):
+        card = self.look('publishes')['slowest']
+        self.assertEqual((card['title'], card['tag'], card['aside']), ('Slowest publishes', 'section', 'last 7 days'))
+        self.assertIsNone(card['empty'])
+        # Ranked without garbage collection: gcc's publish was the longest in all (4h 39m).
+        self.assertEqual([(r['name'], r['time'], r['chip']) for r in card['rows']],
+                         [('big/image:latest', '2h 34m', None), ('gcc:latest', '57m 10s', None),
+                          ('org/tool:1', '47m 10s', 'Linked')])
+        big, gcc, tool = card['rows']
+        self.assertEqual(big['sub'], '10,230 items · 7.3 GB compressed')
+        self.assertEqual(gcc['sub'], '64,547 items · 962 MB compressed · plus 3h 42m of garbage collection')
+        self.assertEqual(tool['sub'], '1.3 GB compressed')
+        self.assertIn('\nBuilt, published ', big['title'])
+        self.assertIn('The publish took 4h 39m in all, 3h 42m of it garbage collection.', gcc['title'])
+        self.assertIn('\nLinked, published ', tool['title'])
+        self.assertEqual(big['bar'], gcc['bar'])
+        self.assertNotEqual(big['bar'], tool['bar'])             # a link has the Linked colour
+        # Bar lengths are in proportion to the times.
+        self.assertAlmostEqual(gcc['width'] / big['width'], 3430 / 9240, delta=0.01)
+        self.assertAlmostEqual(tool['width'] / big['width'], 2830 / 9240, delta=0.01)
+        self.assertIn('Times leave out garbage collection', card['note'])
+
+    def test_slowest_publishes_on_a_phone(self):
+        card = self.look('publishes', width=375)['slowest']
+        self.assertEqual((card['title'], card['tag']), ('Slowest publishes', 'details'))   # closed until opened
+        self.assertEqual(len(card['rows']), 3)
+
+    def test_no_publishes(self):
+        card = self.look('slow')['slowest']                      # the image is still publishing
+        self.assertEqual(card['title'], 'Slowest publishes')
+        self.assertEqual(card['empty'], 'No publishes in the last 7 days.')
+        self.assertEqual(card['rows'], [])
+        self.assertIsNone(card['note'])
+
+    def test_old_exporter_keeps_the_slowest_builds(self):
+        card = self.look('oldbuilds')['slowest']
+        self.assertEqual((card['title'], card['aside']), ('Slowest builds', 'last 7 days'))
+        self.assertEqual([(r['name'], r['time'], r['chip'], r['sub']) for r in card['rows']],
+                         [('big/image:latest', '25m 00s', None, None), ('gcc:latest', '10m 40s', None, None)])
+        self.assertIsNone(card['note'])
 
 
 if __name__ == '__main__':
