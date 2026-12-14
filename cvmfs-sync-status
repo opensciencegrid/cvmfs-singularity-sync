@@ -149,6 +149,18 @@ def publish_lines(pub, now):
     if pub['stage'] == 'processing' and pub.get('items_done'):
         total = pub.get('items_total')
         lines.append('         about %d%s items processed' % (pub['items_done'], ' of %d' % total if total else ''))
+    recent = pub.get('recent') or {}
+    if recent.get('items') is not None and recent.get('window_s'):
+        line = '         %d items in the last %s' % (recent['items'], fmt_duration(recent['window_s']))
+        if recent.get('items_per_min') is not None:
+            line += ' (about %s a minute)' % recent['items_per_min']
+        if recent.get('eta_s') is not None:
+            line += ', about %s left at this rate' % fmt_duration(recent['eta_s'])
+        lines.append(line)
+    if recent.get('io_bytes') is not None and recent.get('io_window_s'):
+        lines.append('         cvmfs_server read and wrote %s in the last %s'
+                     % (fmt_bytes(recent['io_bytes']) if recent['io_bytes'] else 'nothing',
+                        fmt_duration(recent['io_window_s'])))
     if sync_status.is_gc_stage(pub['stage']) and pub.get('gc_started_at'):
         lines.append('         garbage collection running for %s (repository maintenance, not this image;'
                      % fmt_duration(ago(pub['gc_started_at'], now)))
@@ -199,6 +211,8 @@ def cmd_show(args):
                                                    fmt_duration(ago(sync['run_started_at'], now)))
         if sync.get('possibly_stuck'):
             headline += '   (POSSIBLY STUCK)'
+        elif sync.get('slow'):
+            headline += '   (slower than usual, still moving)'
         out.append(headline)
         p = sync['progress']
         out.append('  entry %d/%d   checked %d: %d built, %d linked, %d unchanged, %d failed'
@@ -241,6 +255,8 @@ def cmd_show(args):
             if cur.get('path') == 'relink':
                 line += '   (already in CVMFS: updating the link)'
             out.append(line)
+            if cur.get('possibly_stuck') and cur.get('quiet_s') is not None:
+                out.append('         no progress (output, items or I/O) for %s' % fmt_duration(cur['quiet_s']))
             out.extend(publish_lines(cur.get('publish'), now))
             prev = cur.get('previous_build')
             if prev:
