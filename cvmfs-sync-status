@@ -103,6 +103,18 @@ def open_db(path):
     return sync_status.connect(path, readonly=True)
 
 
+def gc_config(args):
+    """The repository's garbage collection settings and last_gc, best effort (never raises)."""
+    if args.no_gc_info:
+        return None
+    try:
+        return sync_status.read_gc_config(args.repository, args.server_conf or None)
+    except Exception as exc:
+        print("Could not read the garbage collection settings: %s" % sync_status.sanitize_error(exc),
+              file=sys.stderr)
+        return None
+
+
 def snapshot_from(args, entries=False):
     """The status.json document; with entries=True also the entries.json document, as a pair."""
     conn = open_db(args.db)
@@ -110,7 +122,7 @@ def snapshot_from(args, entries=False):
         now = time.time()  # one clock reading, so both files carry the same generated_at
         snap = sync_status.build_snapshot(conn, now=now, timer_interval=args.timer_interval,
                                           check_liveness=not args.no_liveness,
-                                          repository=args.repository)
+                                          repository=args.repository, gc_config=gc_config(args))
         if not entries:
             return snap
         try:
@@ -137,10 +149,37 @@ def publish_lines(pub, now):
     if pub['stage'] == 'processing' and pub.get('items_done'):
         total = pub.get('items_total')
         lines.append('         about %d%s items processed' % (pub['items_done'], ' of %d' % total if total else ''))
+    if sync_status.is_gc_stage(pub['stage']) and pub.get('gc_started_at'):
+        lines.append('         garbage collection running for %s (repository maintenance, not this image;'
+                     % fmt_duration(ago(pub['gc_started_at'], now)))
+        lines.append("         do not restart the sync: check pgrep -af 'swissknife.* gc')")
     if pub.get('stages'):
         lines.append('         done: ' + ', '.join('%s %s' % (labels.get(s['name'], s['name']), fmt_duration(s['seconds']))
                                          for s in pub['stages']))
     return lines
+
+
+def gc_summary_line(gc, now):
+    """One line about automatic garbage collection for `show`, or None."""
+    if not gc:
+        return None
+    if gc.get('enabled') is False:
+        return 'GC        automatic garbage collection is off (CVMFS_AUTO_GC)'
+    parts = []
+    if gc.get('running'):
+        parts.append('running for %s' % fmt_duration(ago(gc.get('started_at'), now)))
+    if gc.get('last_finished_at'):
+        parts.append('last finished %s ago' % fmt_duration(ago(gc['last_finished_at'], now)))
+    elif gc.get('last_finished_raw'):
+        parts.append('last finished %s' % gc['last_finished_raw'])
+    if gc.get('next_due_at') and not gc.get('running'):
+        wait = -ago(gc['next_due_at'], now)
+        parts.append('next due %s' % ('in ~' + fmt_duration(wait) if wait > 0 else 'at the next publish'))
+    if gc.get('last_duration_s'):
+        parts.append('last one took %s' % fmt_duration(gc['last_duration_s']))
+    if gc.get('lapse'):
+        parts.append('every %s' % gc['lapse'].replace(' ago', ''))
+    return 'GC        ' + ', '.join(parts) if parts else None
 
 
 def cmd_show(args):
@@ -238,6 +277,9 @@ def cmd_show(args):
             out.append('  %-60s %3dx  %s' % (img(f['image']), f['consecutive_failures'], f.get('last_error') or ''))
         out.append('')
 
+    gc_line = gc_summary_line(snap.get('gc'), now)
+    if gc_line:
+        out.append(gc_line)
     w = snap['stats'].get('windows', {}).get('24h')
     if w:
         out.append('Last 24h  %d runs (median %s)   %d builds (p50 %s, p90 %s)   %d images failing'
@@ -489,6 +531,12 @@ def main(argv=None):
                         help="seconds between sync runs, for 'next run' estimates (default: %(default)s)")
     parser.add_argument('--repository', default=env('STATUS_REPOSITORY', 'singularity.opensciencegrid.org'),
                         help="CVMFS repository name shown on the dashboard")
+    parser.add_argument('--server-conf', default=env('STATUS_CVMFS_SERVER_CONF', ''),
+                        help="the repository's CVMFS server.conf, read for the garbage collection settings "
+                             "(default: /etc/cvmfs/repositories.d/REPOSITORY/server.conf, "
+                             "or $STATUS_CVMFS_SERVER_CONF)")
+    parser.add_argument('--no-gc-info', action='store_true',
+                        help="don't read server.conf and .cvmfs_status.json for garbage collection details")
     parser.add_argument('--no-liveness', action='store_true',
                         help="don't check whether a running sync's process is still alive")
     sub = parser.add_subparsers(dest='command')

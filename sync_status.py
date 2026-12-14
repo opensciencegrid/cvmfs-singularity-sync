@@ -11,7 +11,9 @@ adds a dependency to the sync itself.  Recording is best effort: no
 StatusRecorder method ever raises.
 """
 
+import calendar
 import contextlib
+import fcntl
 import fnmatch
 import functools
 import hashlib
@@ -50,6 +52,22 @@ DEFAULT_REGISTRY = 'registry.hub.docker.com'
 
 # A phase running longer than this (or 3x the previous build) is flagged.
 STUCK_MIN_SECONDS = 2 * 3600
+# While the publish is in automatic garbage collection, the whole collection is compared with the
+# last one that completed instead: flagged past GC_STUCK_FACTOR times its duration, but never
+# before STUCK_MIN_SECONDS.  A collection walks every catalog of every kept revision, so on a big
+# repository it takes hours, and its length depends on the repository, not on the image being
+# published.  With no completed collection on record the limit is GC_STUCK_NO_HISTORY_SECONDS:
+# on singularity.opensciencegrid.org one ran for more than 5 hours (and was then killed), so 12
+# hours leaves room for a normal one, while a collection that really hangs (and holds up every
+# image after it) is still flagged within a working day.
+GC_STUCK_FACTOR = 2
+GC_STUCK_NO_HISTORY_SECONDS = 12 * 3600
+# Completed collections listed in status.json (gc.recent).
+GC_HISTORY_KEEP = 5
+# CVMFS_DEFAULT_AUTO_GC_LAPSE in cvmfs_server_coda.sh (the same from CVMFS 2.9 to 2.13).
+DEFAULT_AUTO_GC_LAPSE = '1 day ago'
+# Reading .cvmfs_status.json over HTTP gives up after this long.
+GC_STATUS_TIMEOUT = 3.0
 # After this many internal errors the recorder turns itself off for the run.
 MAX_RECORDER_ERRORS = 20
 # Publish progress (items processed, time of the last output) is written at most this often.
@@ -366,6 +384,16 @@ def _read_boot_id():
         return None
 
 
+def _parse_iso(text):
+    """Epoch seconds from an _iso() string, else None."""
+    if not text:
+        return None
+    try:
+        return calendar.timegm(time.strptime(text, '%Y-%m-%dT%H:%M:%SZ'))
+    except (ValueError, TypeError):
+        return None
+
+
 def _iso(ts):
     if ts is None:
         return None
@@ -424,12 +452,24 @@ PUBLISH_STAGES = (
     ('flushing', 'Flushing buffers'),
     ('signing', 'Signing manifest'),
     ('gc', 'Garbage collection'),
+    ('gc_marking', 'GC: marking unreferenced objects'),
+    ('gc_pruning', 'GC: pruning excluded subtrees'),
+    ('gc_sweeping', 'GC: sweeping unreferenced objects'),
+    ('gc_finishing', 'GC: finishing'),
     ('remounting', 'Remounting'),
 )
 PUBLISH_STAGE_ORDER = dict((name, i) for i, (name, _) in enumerate(PUBLISH_STAGES))
 
 # The start of the stdout line that begins each stage (cvmfs_server_publish.sh, swissknife_sync.cc,
 # sync_mediator.cc).  Other lines are passed through and otherwise ignored.
+#
+# Automatic garbage collection (GC) runs inside the publish, between signing and remounting.  It
+# starts with "Running automatic garbage collection" (stage gc), then `cvmfs_swissknife gc` prints
+# one "  --> ..." line per phase (garbage_collector_impl.h, the same from CVMFS 2.9 to 2.13; the
+# pruning phase is newer and only for partial replicas): marking walks every catalog of every kept
+# revision and is the long part, sweeping deletes, and after "done garbage collecting" the shell
+# records last_gc in .cvmfs_status.json (gc_finishing).  A sync that runs older code, and databases
+# written by it, only have gc for the whole collection.
 #
 # Matching is deliberately loose, so that older and newer CVMFS releases work: lines are compared
 # in lower case, after leading dots and whitespace, bracketed tags such as "[INFO]" and a
@@ -454,10 +494,26 @@ PUBLISH_MARKERS = (
     ('signing new manifest', 'signing'),
     ('running automatic garbage collection', 'gc'),
     ('running garbage collection', 'gc'),
+    ('--> marking unreferenced', 'gc_marking'),
+    ('--> pruning excluded', 'gc_pruning'),
+    ('--> sweeping unreferenced', 'gc_sweeping'),
+    ('--> done garbage collecting', 'gc_finishing'),
     ('remounting newly created repository revision', 'remounting'),
     ('forcing remount', 'remounting'),
 )
+# The GC stages, in order.  gc alone (older code) stands for the whole collection.
+GC_STAGES = ('gc', 'gc_marking', 'gc_pruning', 'gc_sweeping', 'gc_finishing')
+
+
+def is_gc_stage(name):
+    """True for a stage of the automatic garbage collection (including future gc_* stages)."""
+    return bool(name) and (name == 'gc' or name.startswith('gc_'))
+
+
 _MARKER_PREFIX_RE = re.compile(r'^(?:\[[^\]]*\]\s*)*(?:(?:cvmfs_)?swissknife(?:\s+sync)?\s*:\s*)?')
+
+
+_ARROW_RE = re.compile(r'^-+>\s*')
 
 
 def publish_stage_of(line):
@@ -465,6 +521,7 @@ def publish_stage_of(line):
     if isinstance(line, bytes):
         line = line.decode('utf-8', 'replace')
     text = _MARKER_PREFIX_RE.sub('', line.strip().lstrip('.').strip().lower(), count=1)
+    text = _ARROW_RE.sub('--> ', text, count=1)
     for prefix, stage in PUBLISH_MARKERS:
         if text.startswith(prefix):
             return stage
@@ -629,6 +686,34 @@ class _PassThrough(object):
             self.broken = True
 
 
+def _drain_after_exit(proc, fd, sink, parse, pause=0.05):
+    """Read the rest of the child's output: while it runs, keep reading (it may be blocked on a
+    full pipe); once it has exited, take only what is already in the pipe and stop.
+
+    cvmfs_server can exit while a process it started still holds stdout open.  Waiting for EOF
+    then would hang the sync, where os.system() used to return as soon as cvmfs_server exited.
+    The pipe is read without blocking, so this never waits on anyone but the child.
+    """
+    flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+    fcntl.fcntl(fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+    after_exit = 0
+    while after_exit < 4096:    # bounded, in case something keeps writing after the child exited
+        exited = proc.poll() is not None
+        try:
+            data = os.read(fd, 65536)
+        except BlockingIOError:
+            if exited:
+                return          # EAGAIN and the child is gone: nothing more to wait for
+            time.sleep(pause)
+            continue
+        if not data:
+            return              # EOF
+        sink.write(data)
+        parse(data)
+        if exited:
+            after_exit += 1
+
+
 def run_publish(argv, recorder=None, out=None, clock=time.time, poll_seconds=5.0):
     """Run `cvmfs_server publish` (argv), passing its stdout through unchanged, and report its
     stages to recorder (publish_stage, publish_progress, publish_done).
@@ -673,6 +758,8 @@ def run_publish(argv, recorder=None, out=None, clock=time.time, poll_seconds=5.0
             while True:
                 ready, _, _ = select.select([fd], [], [], poll_seconds)
                 if not ready:
+                    if proc.poll() is not None:
+                        break       # exited, but something it started still holds stdout open
                     report()        # keeps "last output" honest during a quiet stage
                     continue
                 data = os.read(fd, 65536)
@@ -680,15 +767,12 @@ def run_publish(argv, recorder=None, out=None, clock=time.time, poll_seconds=5.0
                     break
                 sink.write(data)
                 report(parse(data))
+                if proc.poll() is not None:
+                    break           # see _drain_after_exit: never wait for a grandchild's EOF
         finally:
             # Drain whatever is left so the child never blocks on a full pipe, then reap it.
             try:
-                while True:
-                    data = os.read(fd, 65536)
-                    if not data:
-                        break
-                    sink.write(data)
-                    parse(data)
+                _drain_after_exit(proc, fd, sink, parse)
             except OSError:
                 pass
             proc.stdout.close()
@@ -1302,13 +1386,26 @@ def _publish_info(conn, row, since, image_run_id=None, run_id=None, items_total=
     if _has_table(conn, 'publish_stages'):
         if image_run_id is not None:
             rows = conn.execute(
-                "SELECT stage, seconds FROM publish_stages WHERE image_run_id = ? AND started_at >= ? "
+                "SELECT stage, started_at, seconds FROM publish_stages WHERE image_run_id = ? AND started_at >= ? "
                 "ORDER BY started_at, id", (image_run_id, since or 0))
         else:
             rows = conn.execute(
-                "SELECT stage, seconds FROM publish_stages WHERE run_id = ? AND image_run_id IS NULL "
+                "SELECT stage, started_at, seconds FROM publish_stages WHERE run_id = ? AND image_run_id IS NULL "
                 "AND started_at >= ? ORDER BY started_at, id", (run_id, since or 0))
+        rows = rows.fetchall()
         info['stages'] = [{'name': r['stage'], 'seconds': _round(r['seconds'])} for r in rows]
+    else:
+        rows = []
+    if is_gc_stage(stage):
+        # When the garbage collection began: its first finished stage, else the current one.
+        # Only GC stages after the last non-GC stage count (an earlier, failed publish of the same
+        # image may have had its own).
+        started = _col(row, 'pub_stage_started_at')
+        for r in reversed(rows):
+            if not is_gc_stage(r['stage']):
+                break
+            started = r['started_at']
+        info['gc_started_at'] = _iso(started)
     return info
 
 
@@ -1333,6 +1430,225 @@ def _publish_stage_stats(conn, now, seconds=7 * DAY):
                           'max_s': _round(max(values)),
                           'total_s': _round(sum(values), 0)})
     return out
+
+
+def gc_history(conn, limit=GC_HISTORY_KEEP):
+    """The garbage collections that completed, newest first, from the recorded publish stages.
+
+    A collection completed when its publish went on from a GC stage to remounting: CVMFS aborts
+    the publish when GC fails, and a sync that is killed never records the stage.  Each item has
+    started_at, finished_at (epoch seconds), seconds and phases [(stage, seconds), ...].  Stages
+    are kept KEEP_PUBLISH_STAGES_DAYS, so older collections are not known.
+    """
+    if not _has_table(conn, 'publish_stages'):
+        return []
+    groups = conn.execute(
+        "SELECT DISTINCT run_id, image_run_id FROM publish_stages "
+        "WHERE stage = 'gc' OR stage LIKE 'gc\\_%' ESCAPE '\\'").fetchall()
+    done = []
+    for group in groups:
+        if group['image_run_id'] is not None:
+            rows = conn.execute(
+                "SELECT stage, started_at, seconds FROM publish_stages WHERE image_run_id = ? "
+                "ORDER BY started_at, id", (group['image_run_id'],))
+        else:
+            rows = conn.execute(
+                "SELECT stage, started_at, seconds FROM publish_stages WHERE run_id = ? "
+                "AND image_run_id IS NULL ORDER BY started_at, id", (group['run_id'],))
+        gc = None
+        for row in rows:
+            if is_gc_stage(row['stage']):
+                if gc is None:
+                    gc = {'started_at': row['started_at'], 'phases': []}
+                gc['phases'].append((row['stage'], row['seconds']))
+            elif row['stage'] == 'remounting' and gc is not None:
+                gc['finished_at'] = row['started_at']
+                gc['seconds'] = sum(sec for _, sec in gc['phases'])
+                done.append(gc)
+                gc = None
+            else:
+                gc = None   # another publish began, or the stages are out of order
+    done.sort(key=lambda g: g['finished_at'], reverse=True)
+    return done[:limit]
+
+
+_LAPSE_RE = re.compile(r'^\s*(\d+)\s*(second|sec|minute|min|hour|day|week|fortnight)s?\s+ago\s*$', re.I)
+_LAPSE_UNIT = {'second': 1, 'sec': 1, 'minute': 60, 'min': 60, 'hour': 3600, 'day': DAY,
+               'week': 7 * DAY, 'fortnight': 14 * DAY}
+
+
+def lapse_seconds(text):
+    """Seconds in a CVMFS_AUTO_GC_LAPSE such as "1 day ago" or "12 hours ago", else None.
+
+    Only the simple "N unit(s) ago" form is understood (GNU date accepts much more: months and
+    years have no fixed length, so they are not converted).
+    """
+    match = _LAPSE_RE.match(text or '')
+    if not match:
+        return None
+    return int(match.group(1)) * _LAPSE_UNIT[match.group(2).lower()]
+
+
+_MONTHS = dict((name, i + 1) for i, name in enumerate(
+    ('jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec')))
+_DATE_UTC_RE = re.compile(
+    r'^\s*(?:[A-Za-z]{3},?\s+)?([A-Za-z]{3})\s+(\d{1,2})\s+(\d{1,2}):(\d{2}):(\d{2})\s+'
+    r'(?:UTC|GMT|Z)\s+(\d{4})\s*$')
+
+
+def parse_date_utc(text):
+    """Epoch seconds from `date --utc` output in the C locale ("Sat Dec 12 12:13:19 UTC 2026"),
+    else None.  Parsed by hand: strptime would follow the locale of the exporter."""
+    match = _DATE_UTC_RE.match(text or '')
+    if not match:
+        return None
+    month = _MONTHS.get(match.group(1).lower())
+    if month is None:
+        return None
+    year, day = int(match.group(6)), int(match.group(2))
+    hour, minute, second = int(match.group(3)), int(match.group(4)), int(match.group(5))
+    if not (1 <= day <= calendar.monthrange(year, month)[1] and hour < 24 and minute < 60 and second < 61):
+        return None
+    return calendar.timegm((year, month, day, hour, minute, second, 0, 0, 0))
+
+
+def parse_server_conf(text):
+    """KEY=value lines of a CVMFS server.conf as a dict.  Not run as shell: quotes around the
+    value are removed, comments and anything that is not a plain assignment are ignored."""
+    conf = {}
+    for line in (text or '').splitlines():
+        line = line.strip()
+        if not line or line.startswith('#'):
+            continue
+        if line.startswith('export '):
+            line = line[len('export '):].strip()
+        key, sep, value = line.partition('=')
+        key = key.strip()
+        if not sep or not re.match(r'^[A-Za-z_][A-Za-z0-9_]*$', key):
+            continue
+        value = value.strip()
+        if value[:1] in ('"', "'"):
+            end = value.find(value[0], 1)
+            value = value[1:end] if end > 0 else value[1:]
+        else:
+            value = value.split(' #', 1)[0].strip()
+        conf[key] = value
+    return conf
+
+
+def _default_read_file(path):
+    with open(path, 'rb') as fp:
+        return fp.read(1 << 20)
+
+
+def _default_fetch(url, timeout):
+    import urllib.request
+    with urllib.request.urlopen(url, timeout=timeout) as resp:
+        return resp.read(1 << 20)
+
+
+def read_gc_config(repository, server_conf=None, read_file=None, fetch=None, timeout=GC_STATUS_TIMEOUT):
+    """What the repository's configuration says about automatic garbage collection, best effort.
+
+    Reads server_conf (default /etc/cvmfs/repositories.d/<repository>/server.conf) and
+    .cvmfs_status.json, where CVMFS records the end of the last successful collection (last_gc).
+    Like cvmfs_server, that file is read from the local upstream storage when there is one, else
+    from $CVMFS_STRATUM0 over HTTP (the other is tried when the first fails).  read_file(path) and
+    fetch(url, timeout) return bytes; tests replace them.  Never raises: what could not be read is
+    left out and `errors` says why.
+    """
+    read_file = read_file or _default_read_file
+    fetch = fetch or _default_fetch
+    out = {'errors': []}
+    try:
+        path = server_conf or '/etc/cvmfs/repositories.d/%s/server.conf' % repository
+        try:
+            conf = parse_server_conf(read_file(path).decode('utf-8', 'replace'))
+        except Exception as exc:
+            out['errors'].append('server.conf: %s' % sanitize_error(exc, 120))
+            return out
+        auto = conf.get('CVMFS_AUTO_GC')
+        out['enabled'] = auto == 'true' if auto is not None else False
+        lapse = conf.get('CVMFS_AUTO_GC_LAPSE') or None
+        out['lapse_default'] = lapse is None
+        out['lapse'] = lapse or DEFAULT_AUTO_GC_LAPSE
+        if conf.get('CVMFS_AUTO_GC_TIMESPAN'):
+            out['timespan'] = conf['CVMFS_AUTO_GC_TIMESPAN']
+
+        sources = []
+        upstream = conf.get('CVMFS_UPSTREAM_STORAGE') or ''
+        if upstream.startswith('local,'):
+            parts = upstream.split(',')
+            if len(parts) >= 3 and parts[2]:
+                sources.append(('file', os.path.join(parts[2], '.cvmfs_status.json')))
+        if conf.get('CVMFS_STRATUM0', '').startswith(('http://', 'https://')):
+            sources.append(('url', conf['CVMFS_STRATUM0'].rstrip('/') + '/.cvmfs_status.json'))
+        for kind, where in sources:
+            try:
+                raw = read_file(where) if kind == 'file' else fetch(where, timeout)
+                status = json.loads(raw.decode('utf-8', 'replace'))
+                last = status.get('last_gc') if isinstance(status, dict) else None
+            except Exception as exc:
+                out['errors'].append('.cvmfs_status.json (%s): %s' % (kind, sanitize_error(exc, 120)))
+                continue
+            out['status_read'] = True
+            if isinstance(last, str) and last.strip():
+                parsed = parse_date_utc(last)
+                if parsed is not None:
+                    out['last_gc'] = parsed
+                else:
+                    out['last_gc_raw'] = last.strip()[:64]
+            break
+        if not sources:
+            out['errors'].append('.cvmfs_status.json: no local upstream or CVMFS_STRATUM0 in server.conf')
+    except Exception as exc:     # never let this break the export
+        out['errors'].append(sanitize_error(exc, 120))
+    return out
+
+
+def _gc_threshold(last_seconds):
+    """The "possibly stuck" limit for a running garbage collection (see GC_STUCK_FACTOR)."""
+    if last_seconds:
+        return max(STUCK_MIN_SECONDS, GC_STUCK_FACTOR * last_seconds)
+    return GC_STUCK_NO_HISTORY_SECONDS
+
+
+def _gc_summary(history, config, current_publish, now):
+    """status.json `gc`: the configuration, the last collections and the one running, or None."""
+    gc = {}
+    if config:
+        for key in ('enabled', 'lapse', 'lapse_default', 'timespan'):
+            if key in config:
+                gc[key] = config[key]
+        if config.get('last_gc') is not None:
+            gc['last_finished_at'] = _iso(config['last_gc'])
+        elif config.get('last_gc_raw'):
+            gc['last_finished_raw'] = config['last_gc_raw']
+        lapse = lapse_seconds(config.get('lapse'))
+        if lapse:
+            gc['lapse_s'] = lapse
+        if config.get('enabled') and lapse and config.get('last_gc') is not None:
+            # Due on the first publish once last_gc is older than the lapse.
+            gc['next_due_at'] = _iso(config['last_gc'] + lapse)
+        elif config.get('enabled') and config.get('status_read') and 'last_gc' not in config \
+                and 'last_gc_raw' not in config:
+            gc['never_run'] = True   # no last_gc at all: due on the next publish
+    if history:
+        last = history[0]
+        gc['last_duration_s'] = _round(last['seconds'], 0)
+        gc['last_completed_at'] = _iso(last['finished_at'])
+        gc['last_phases'] = [{'name': name, 'seconds': _round(sec)} for name, sec in last['phases']]
+        gc['recent'] = [{'finished_at': _iso(g['finished_at']), 'duration_s': _round(g['seconds'], 0)}
+                        for g in history]
+    running = bool(current_publish and is_gc_stage(current_publish.get('stage')))
+    if running:
+        gc['running'] = True
+        gc['started_at'] = current_publish.get('gc_started_at') or current_publish.get('stage_started_at')
+        gc['stage'] = current_publish['stage']
+        gc['threshold_s'] = _round(_gc_threshold(history[0]['seconds'] if history else None), 0)
+    elif gc:
+        gc['running'] = False
+    return gc or None
 
 
 def _previous_completed_run(conn, before_run_id):
@@ -1514,8 +1830,12 @@ def _new_failures(conn, run_rows):
 
 def build_snapshot(conn, now=None, timer_interval=900, check_liveness=True,
                    repository='singularity.opensciencegrid.org',
-                   recent_limit=25, next_limit=10, runs_limit=15, failing_limit=20):
-    """Build the status.json document (a dict) from a database connection."""
+                   recent_limit=25, next_limit=10, runs_limit=15, failing_limit=20, gc_config=None):
+    """Build the status.json document (a dict) from a database connection.
+
+    gc_config is what read_gc_config() found (optional): with it, `gc` also says when the last
+    garbage collection finished and when the next one is due.
+    """
     now = now if now is not None else time.time()
     snap = {
         'schema': SNAPSHOT_SCHEMA,
@@ -1532,8 +1852,15 @@ def build_snapshot(conn, now=None, timer_interval=900, check_liveness=True,
         'runs': [],
         'stats': {},
     }
+    try:
+        history = gc_history(conn)
+    except sqlite3.Error:
+        history = []
     run = conn.execute("SELECT * FROM runs ORDER BY run_id DESC LIMIT 1").fetchone()
     if run is None:
+        gc = _gc_summary(history, gc_config, None, now)
+        if gc:
+            snap['gc'] = gc
         return snap
 
     run_id = run['run_id']
@@ -1646,7 +1973,15 @@ def build_snapshot(conn, now=None, timer_interval=900, check_liveness=True,
                 previous = _previous_build(conn, img['image'], exclude_id=img['id'])
                 if previous:
                     current['previous_build'] = previous
-                if img['phase_started_at'] is not None:
+                publish = current.get('publish')
+                gc_start = _parse_iso(publish.get('gc_started_at')) if publish else None
+                if gc_start is not None:
+                    # In garbage collection: the whole collection against the last one.
+                    threshold = _gc_threshold(history[0]['seconds'] if history else None)
+                    current['possibly_stuck'] = now - gc_start > threshold
+                    current['stuck_threshold_s'] = _round(threshold, 0)
+                    current['stuck_basis'] = 'gc'
+                elif img['phase_started_at'] is not None:
                     elapsed = now - img['phase_started_at']
                     threshold = STUCK_MIN_SECONDS
                     if img['phase'] == 'build' and previous and previous['build_s']:
@@ -1818,6 +2153,9 @@ def build_snapshot(conn, now=None, timer_interval=900, check_liveness=True,
     if publish_stages:
         stats['publish_stages_7d'] = publish_stages
     snap['stats'] = stats
+    gc = _gc_summary(history, gc_config, (snap['current'] or {}).get('publish') if running else None, now)
+    if gc:
+        snap['gc'] = gc
     return snap
 
 
