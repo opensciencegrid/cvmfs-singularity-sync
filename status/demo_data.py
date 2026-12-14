@@ -29,6 +29,13 @@ sys.path.insert(0, os.path.dirname(HERE))
 import sync_status  # noqa: E402
 
 DAY = 86400
+# The current image's publish is in automatic garbage collection (daily, hours long):
+#   gc-marking   marking, with earlier collections on record
+#   gc-first     marking for 3.5 hours with none on record (as after a restart killed the last one)
+#   gc-sweeping  sweeping, after hours of marking
+#   gc-stuck     marking for longer than twice the last collection
+#   gc-old       a sync that runs older code: one gc stage for the whole collection
+GC_STATES = ('gc-marking', 'gc-first', 'gc-sweeping', 'gc-stuck', 'gc-old')
 MUTABLE_TAGS = {'latest', 'stable', 'testing', 'unstable', 'devel', 'nightly', 'main',
                 'master', 'dev', 'edge', 'base', 'latest-base'}
 SOURCE = 'https://raw.githubusercontent.com/opensciencegrid/cvmfs-singularity-sync/master/docker_images.txt'
@@ -122,6 +129,13 @@ class Simulator(object):
         wild = [e for e in entries if '*' in e]
         self.flaky_wildcard = self.rng.choice([e for e in wild if e.count('/') >= 2] or wild)
         self.protected = None
+        # Daily garbage collection (the gc-* states): how often, how long, with its phases (newer
+        # sync) or as one gc stage (older sync).  None keeps the occasional short gc of the others.
+        self.gc_every = None
+        self.gc_hours = (2.8, 4.2)
+        self.gc_phases = True
+        self.last_gc = 0.0
+        self.gc_until = float('inf')    # no daily collection after this (the current one is next)
 
     @staticmethod
     def full(entry, tag):
@@ -140,14 +154,30 @@ class Simulator(object):
         if r.random() < 0.1:
             plan.append(('removing_tags', 0.3))
         plan += [('tagging', 0.04), ('flushing', 0.02), ('signing', 0.03)]
-        if gc or r.random() < 0.03:
+        daily = self.gc_every is not None and clock.t - self.last_gc > self.gc_every and clock.t < self.gc_until
+        if self.gc_every is None and (gc or r.random() < 0.03):
             plan.append(('gc', 2.0))
-        plan.append(('remounting', 0.03))
-        weight = sum(w for _, w in plan)
+        weight = sum(w for _, w in plan) + 0.03
         for name, w in plan:
             rec.publish_stage(name)
             clock.advance(seconds * w / weight * r.uniform(0.8, 1.2))
+        if daily:
+            self.collect_garbage(rec, clock)
+        rec.publish_stage('remounting')
+        clock.advance(seconds * 0.03 / weight * r.uniform(0.8, 1.2))
         rec.publish_done()
+
+    def collect_garbage(self, rec, clock, total=None, phases=None):
+        """A daily automatic garbage collection of a big repository: hours, mostly marking."""
+        total = total or self.stage_rng.uniform(*self.gc_hours) * 3600
+        if phases is None:
+            phases = self.gc_phases
+        plan = ([('gc', 0.002), ('gc_marking', 0.81), ('gc_sweeping', 0.18), ('gc_finishing', 0.008)]
+                if phases else [('gc', 1.0)])
+        for name, share in plan:
+            rec.publish_stage(name)
+            clock.advance(total * share)
+        self.last_gc = clock.t
 
     def image_size(self):
         return int(min(18e9, max(40e6, self.rng.lognormvariate(math.log(1.4e9), 1.0))))
@@ -333,6 +363,26 @@ def add_demo_extras(conn, now):
     conn.commit()
 
 
+def write_gc_files(directory, last_gc):
+    """A server.conf with automatic garbage collection on, and the .cvmfs_status.json CVMFS writes
+    after a successful collection (last_gc in `date --utc` format), in a local upstream storage."""
+    os.makedirs(directory, exist_ok=True)
+    with open(os.path.join(directory, 'server.conf'), 'w') as fp:
+        fp.write('# Simulated, for the status page demo\n'
+                 'CVMFS_REPOSITORY_NAME=singularity.opensciencegrid.org\n'
+                 'CVMFS_UPSTREAM_STORAGE=local,%s/txn,%s\n'
+                 'CVMFS_STRATUM0=http://localhost/cvmfs/singularity.opensciencegrid.org\n'
+                 'CVMFS_AUTO_GC=true\n'
+                 'CVMFS_AUTO_GC_TIMESPAN="2 days ago"\n' % (directory, directory))
+    days = ('Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun')
+    months = ('Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec')
+    t = time.gmtime(last_gc)
+    stamp = '%s %s %2d %02d:%02d:%02d UTC %d' % (days[t.tm_wday], months[t.tm_mon - 1], t.tm_mday,
+                                                t.tm_hour, t.tm_min, t.tm_sec, t.tm_year)
+    with open(os.path.join(directory, '.cvmfs_status.json'), 'w') as fp:
+        fp.write('{"last_gc": "%s"}\n' % stamp)
+
+
 def set_demo_now(conn, now):
     conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('demo_now', ?)", (repr(now),))
     conn.commit()
@@ -369,8 +419,13 @@ def main():
                         help="do not simulate: move an existing database's timeline so that now is now")
     parser.add_argument('--db', required=True)
     parser.add_argument('--days', type=int, default=30)
-    parser.add_argument('--state', choices=('running', 'idle', 'stuck', 'publish', 'build-publish', 'cleanup'),
-                        default='running')
+    parser.add_argument('--state', choices=('running', 'idle', 'stuck', 'publish', 'build-publish', 'cleanup')
+                        + GC_STATES, default='running')
+    parser.add_argument('--daily-gc', action='store_true',
+                        help="simulate a daily garbage collection of a few hours (implied by the gc-* states)")
+    parser.add_argument('--gc-dir',
+                        help="also write a server.conf and .cvmfs_status.json for the simulated repository "
+                             "here, for cvmfs-sync-status --server-conf DIR/server.conf")
     parser.add_argument('--seed', type=int, default=584)
     parser.add_argument('--images', default=os.path.join(os.path.dirname(HERE), 'docker_images.txt'))
     args = parser.parse_args()
@@ -390,6 +445,10 @@ def main():
 
     sim = Simulator(all_entries, args.seed)
     sim.stage_rng = random.Random(args.seed + 1)
+    if args.state in GC_STATES or args.daily_gc:
+        # Daily collections; for gc-first none ever completes (and no short one either).
+        sim.gc_every = 1e12 if args.state == 'gc-first' else DAY
+        sim.gc_phases = args.state != 'gc-old'
     rng = sim.rng
     real_start = time.time()
     t0 = 1.7e9
@@ -415,6 +474,9 @@ def main():
     sim.protected = target_image
 
     horizon = t0 + args.days * DAY
+    # The collection in progress at the end is due because the last one is a day old.
+    if args.state in GC_STATES:
+        sim.gc_until = horizon - 0.95 * DAY
     run_no = 0
     forced_done = aborted_done = False
     last_start = last_end = None
@@ -501,6 +563,48 @@ def main():
                 rec.publish_stage('gc')
                 rec.publish_progress(0, clock.t + 0.4, force=True)
                 sim_now = clock.t + 11 * 60 + 23
+            elif args.state in GC_STATES:
+                # A new build whose publish, after about an hour, started the daily collection.
+                rec.info(image_hash='%064x' % rng.getrandbits(256), compressed_bytes=961994466)
+                rec.phase('build')
+                clock.advance(97)
+                rec.phase_done()
+                rec.info(items_total=64547)
+                rec.phase('move')
+                clock.advance(6)
+                rec.phase_done()
+                rec.note('relinked')
+                rec.note('built')
+                rec.phase('publish')
+                for stage, seconds in (('starting', 1.8), ('processing', 3112.3), ('uploading', 669.8),
+                                       ('committing', 1.0), ('finishing_uploads', 0.0),
+                                       ('exporting_manifest', 0.1), ('removing_tags', 0.1),
+                                       ('tagging', 0.1), ('flushing', 0.1), ('signing', 0.2)):
+                    rec.publish_stage(stage)
+                    if stage == 'processing':
+                        rec.publish_progress(64500, clock.t + seconds - 1, force=True)
+                    clock.advance(seconds)
+                last = [g['seconds'] for g in sync_status.gc_history(rec._conn, 1)]
+                rec.publish_stage('gc')
+                if args.state == 'gc-old':
+                    elapsed = 3 * 3600 + 27 * 60
+                elif args.state == 'gc-sweeping':
+                    clock.advance(1.6)
+                    rec.publish_stage('gc_marking')
+                    clock.advance(2 * 3600 + 51 * 60)
+                    rec.publish_stage('gc_sweeping')
+                    elapsed = 22 * 60
+                else:
+                    clock.advance(1.6)
+                    rec.publish_stage('gc_marking')
+                    if args.state == 'gc-stuck' and last:
+                        elapsed = 2 * last[0] + 40 * 60
+                    elif args.state == 'gc-first':
+                        elapsed = 3 * 3600 + 27 * 60
+                    else:
+                        elapsed = 80 * 60
+                rec.publish_progress(64500, clock.t, force=True)
+                sim_now = clock.t + elapsed
             elif args.state == 'build-publish':
                 # A new build, now publishing: about a quarter of its items processed.
                 rec.info(image_hash='%064x' % rng.getrandbits(256), compressed_bytes=3870211433)
@@ -523,7 +627,12 @@ def main():
 
     conn = sync_status.connect(args.db)
     sync_status.prune(conn, now=sim_now)
-    shift_timestamps(conn, time.time() - sim_now)
+    offset = time.time() - sim_now
+    shift_timestamps(conn, offset)
+    if args.gc_dir:
+        # The last successful collection: the simulated one, else (gc-first) about 1.4 days ago.
+        last_gc = sim.last_gc + offset if sim.last_gc else time.time() - 1.4 * DAY
+        write_gc_files(args.gc_dir, last_gc)
     set_demo_now(conn, time.time())
     add_demo_extras(conn, time.time())
     conn.execute('VACUUM')

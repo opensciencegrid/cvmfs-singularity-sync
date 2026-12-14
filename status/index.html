@@ -374,6 +374,13 @@
   .pub-done { margin-top: 8px; color: var(--ink-2); font-size: var(--fs-2); display: flex; flex-wrap: wrap; gap: 2px 6px; }
   .pub-done ol { display: contents; list-style: none; }
   .pub-done li { white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .gc-prev { margin: 8px 0 0; font-variant-numeric: tabular-nums; }
+  .gc-why { margin: 6px 0 0; color: var(--ink-2); font-size: var(--fs-2); max-width: 90ch; }
+  .pub.gc .ta { margin-top: 12px; }
+  .gc-line { margin: 12px 0 0; font-size: var(--fs-2); color: var(--ink-2); font-variant-numeric: tabular-nums; }
+  .gc-line > span + span::before { content: "·"; margin: 0 7px; color: var(--baseline); }
+  .gc-line-head { color: var(--ink); font-weight: 600; }
+  .gc-line > .gc-line-head + span::before { content: none; }
   .pub-done li:not(:last-child)::after { content: "·"; margin-left: 6px; color: var(--baseline); }
   .stage-tables { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 20px 48px; }
   .stage-head { margin: 0 0 4px; font-size: var(--fs-3); font-weight: 600; color: var(--ink); }
@@ -404,6 +411,8 @@
   .ta-caption { margin-top: 6px; font-size: var(--fs-3); color: var(--ink); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .ta-caption .dot { background: var(--ta-color); border: 1px solid var(--ink); }
   .ta-caption .ta-state { color: var(--ink-2); font-size: var(--fs-2); }
+  .ta-caption .ta-text { flex: 1 1 14em; min-width: 0; }
+  .ta-caption .dot { flex: none; }
 
   .counts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 16px; margin-top: 16px; }
   .count .v { font-size: var(--fs-6); font-weight: 600; }
@@ -651,6 +660,8 @@
         <dd>Moving the finished build from the build directory into the CVMFS staging area. Only used when a separate build directory is configured.</dd>
         <dt>4 Publish</dt>
         <dd>Running cvmfs_server publish, which makes the change visible in the CVMFS repository. The page shows its stages, such as processing changes, committing catalogs and garbage collection. Some stages print nothing for a long time; that alone does not mean the publish is stuck.</dd>
+        <dt>Garbage collection</dt>
+        <dd>Repository-wide CVMFS maintenance that deletes files no kept revision uses any more. CVMFS runs it inside the first publish once the last successful collection is older than a set time (by default 1 day), so whichever image is publishing then waits for it, often for hours. Marking unreferenced objects is the long phase. Restarting the sync during a collection throws its work away, and the next publish starts it over.</dd>
         <dt>Skipped</dt>
         <dd>A phase this image did not need, shown dashed and struck through. When CVMFS already has the content, often under another tag, the sync only updates the link: there is no build and no move.</dd>
       </dl>
@@ -691,8 +702,21 @@ const PUBLISH_STAGE_LABEL = {
   hardlinks: 'Processing hardlinks', bundles: 'Processing file bundles', committing: 'Committing catalogs',
   finishing_uploads: 'Finishing uploads', exporting_manifest: 'Exporting manifest',
   removing_tags: 'Removing old auto tags', tagging: 'Tagging', flushing: 'Flushing buffers',
-  signing: 'Signing manifest', gc: 'Garbage collection', remounting: 'Remounting',
+  signing: 'Signing manifest', gc: 'Garbage collection', gc_marking: 'GC: marking unreferenced objects',
+  gc_pruning: 'GC: pruning excluded subtrees', gc_sweeping: 'GC: sweeping unreferenced objects',
+  gc_finishing: 'GC: finishing', remounting: 'Remounting',
 };
+// Automatic garbage collection (GC) runs inside a publish, between signing and remounting. These
+// are the phases cvmfs_swissknife gc reports, in order; the stage gc alone is its start, or the
+// whole collection when the sync runs older code. Pruning only happens on partial replicas.
+const GC_PHASES = ['gc_marking', 'gc_pruning', 'gc_sweeping', 'gc_finishing'];
+const GC_PHASE_TEXT = {
+  gc_marking: 'marking unreferenced objects', gc_pruning: 'pruning excluded subtrees',
+  gc_sweeping: 'sweeping unreferenced objects', gc_finishing: 'finishing',
+};
+// Without a completed collection on record the exporter flags a GC after this long
+// (GC_STUCK_NO_HISTORY_SECONDS in sync_status.py); with one, after twice its length, at least 2 hours.
+const GC_NO_HISTORY_S = 12 * 3600;
 // A publish that has printed nothing for this long says so, as information only: garbage
 // collection and catalog commits can be quiet for a long time, so silence is no alarm.
 const PUBLISH_QUIET_S = 300;
@@ -1214,8 +1238,9 @@ function publishItems(pub) {
 // The publish in progress (current.publish): the stage, time in it, the last output, the items
 // processed and the stages already done. Nothing here is a live region: the ticking times are
 // never announced, and the block is rebuilt (and so read again) only when the data changes.
-function publishBlock(pub) {
+function publishBlock(pub, cur) {
   if (!pub || !pub.stage) return null;
+  if (isGcStage(pub.stage)) return gcBlock(pub, cur);
   const lastOut = ts(pub.last_output_at);
   const quietFrom = lastOut !== null ? lastOut : ts(pub.stage_started_at);
   const items = publishItems(pub);
@@ -1243,6 +1268,139 @@ function publishBlock(pub) {
     done.length ? h('div', { class: 'pub-done' }, h('span', { text: 'Done:' }),
       h('ol', { 'aria-label': 'Finished publish stages' }, done.map(st =>
         h('li', null, stageLabel(st.name) + ' ', h('span', { text: fmtDur(st.seconds) }))))) : null);
+}
+
+function isGcStage(name) { return name === 'gc' || /^gc_/.test(String(name || '')); }
+
+function isoOf(sec) { return new Date(sec * 1000).toISOString().replace(/\.\d+Z$/, 'Z'); }
+
+// When the collection in progress began: from the exporter, else (an older one) the start of the
+// current stage less the GC stages that finished just before it.
+function gcStart(pub) {
+  const given = ts(pub.gc_started_at);
+  if (given !== null) return given;
+  let start = ts(pub.stage_started_at);
+  if (start === null) return null;
+  const done = Array.isArray(pub.stages) ? pub.stages : [];
+  for (let i = done.length - 1; i >= 0 && isGcStage(done[i].name); i--) start -= done[i].seconds || 0;
+  return start;
+}
+
+// "phase 1 of 3" for a GC phase. Pruning only counts when this collection has it.
+function gcStep(pub) {
+  if (!GC_PHASES.includes(pub.stage)) return null;
+  const seen = (Array.isArray(pub.stages) ? pub.stages.map(st => st.name) : []).concat(pub.stage);
+  const phases = GC_PHASES.filter(p => p !== 'gc_pruning' || seen.includes('gc_pruning'));
+  return { n: phases.indexOf(pub.stage) + 1, of: phases.length };
+}
+
+// How often CVMFS collects: the lapse without " ago" ("1 day").
+function gcEvery(gc) { return String((gc && gc.lapse) || '1 day ago').replace(/\s+ago\s*$/i, ''); }
+
+// When the last collection finished: the repository's own record (last_gc), else the sync's.
+function gcLastFinished(gc) { return gc.last_finished_at || gc.last_completed_at || null; }
+
+function gcWhyText(gc) {
+  return 'This is repository-wide CVMFS maintenance, not caused by this image. CVMFS runs it during the first publish ' +
+    'once the last successful collection is older than ' + gcEvery(gc) + '. Restarting the sync throws away its progress, ' +
+    'and the next publish starts it over.';
+}
+
+// The collection against the last full one: a time axis from 0 to the "possibly stuck" threshold,
+// with a tick where the last collection ended (when known) and a marker for now.
+function gcAxis(cur, start, gc) {
+  const last = gc.last_duration_s || 0;
+  const limit = cur.stuck_threshold_s || (last ? Math.max(7200, 2 * last) : GC_NO_HISTORY_S);
+  if (start === null || !limit) return null;
+  const tickAt = last ? Math.min(100, last / limit * 100) : null;
+  const limitText = limit % 3600 === 0 ? (limit / 3600) + 'h' : fmtDur(limit, true);
+  const nowMark = h('i', { class: 'ta-now' });
+  const dot = h('i', { class: 'dot', 'aria-hidden': 'true' });
+  const sentence = h('span', { class: 'ta-text' });
+  const state = h('span', { class: 'ta-state' });
+  const root = liveFn(el => {
+    const elapsed = Math.max(0, now() - start);
+    const level = cur.possibly_stuck || elapsed >= limit ? 'critical' : last && elapsed >= 1.5 * last ? 'warning' : 'ok';
+    nowMark.style.left = Math.min(100, elapsed / limit * 100).toFixed(2) + '%';
+    if (el.dataset.level !== level) el.dataset.level = level;
+    // An older exporter sends no gc object: then nothing is known about earlier collections.
+    const text = 'garbage collection running ' + fmtDur(elapsed, true) +
+      (last ? '; the last full one took ' + fmtDur(last, true) : snap && snap.gc ? '; no full collection on record' : '');
+    if (sentence.textContent !== text) { sentence.textContent = text; el.setAttribute('aria-label', text); }
+    const note = level === 'critical' ? 'at the stuck threshold' : level === 'warning' ? 'longer than last time' : '';
+    if (state.textContent !== note) state.textContent = note;
+  }, 'div', { class: 'ta', role: 'img' });
+  root.append(
+    h('div', { class: 'ta-line' }, tickAt !== null ? h('i', { class: 'ta-tick', style: 'left:' + tickAt.toFixed(2) + '%' }) : null,
+      h('i', { class: 'ta-end' }), nowMark),
+    h('div', { class: 'ta-labels', 'aria-hidden': 'true' },
+      // The label ends at the tick, away from "stuck at" on the right (the tick is usually near the middle).
+      tickAt !== null ? h('span', { style: tickAt < 30 ? 'left:0' : 'left:' + tickAt.toFixed(2) + '%;transform:translateX(-100%)', text: 'last GC ' + fmtDur(last, true) }) : null,
+      h('span', { class: 'r', text: 'stuck at ' + limitText })),
+    h('div', { class: 'ta-caption', 'aria-hidden': 'true' }, dot, sentence, state));
+  return root;
+}
+
+// The publish while it is in garbage collection: the GC phase as the heading, its step, the time
+// in this phase and in the whole collection, how the last one went, and what GC is.
+function gcBlock(pub, cur) {
+  const gc = (snap && snap.gc) || {};
+  const phase = GC_PHASE_TEXT[pub.stage];
+  const step = gcStep(pub);
+  const start = gcStart(pub);
+  const done = Array.isArray(pub.stages) ? pub.stages : [];
+  const lastDone = gcLastFinished(gc);
+  const axis = gcAxis(cur || {}, start, gc);
+  // The axis already says how long the last one took.
+  const previous = [];
+  if (gc.last_duration_s && !axis) previous.push('The last full collection took ' + fmtDur(gc.last_duration_s, true));
+  if (lastDone) {
+    previous.push(h('span', null, (previous.length ? ' and finished ' : 'The last collection finished '), liveAgo(lastDone)));
+  } else if (gc.last_finished_raw) {
+    previous.push((previous.length ? ' and finished ' : 'The last collection finished ') + gc.last_finished_raw);
+  }
+  // Once the phases are known, the stage gc is only their start.
+  const label = name => name === 'gc' && (GC_PHASES.includes(pub.stage) || done.some(st => GC_PHASES.includes(st.name)))
+    ? 'GC: starting' : stageLabel(name);
+  return h('div', { class: 'pub gc', role: 'group', 'aria-label': 'Publish progress: garbage collection' },
+    h('div', { class: 'pub-now' },
+      h('span', { class: 'pub-stage', text: phase ? 'Garbage collection: ' + phase : 'Garbage collection' }),
+      h('span', { class: 'pub-meta' },
+        step ? h('span', { text: 'phase ' + step.n + ' of ' + step.of }) : null,
+        phase && pub.stage_started_at ? h('span', null, live('since', pub.stage_started_at), ' in this phase') : null,
+        start !== null ? h('span', null, live('since', isoOf(start)), ' in garbage collection') : null)),
+    axis || '',
+    previous.length ? h('p', { class: 'gc-prev' }, ...previous, '.') : '',
+    h('p', { class: 'gc-why', text: gcWhyText(gc) }),
+    done.length ? h('div', { class: 'pub-done' }, h('span', { text: 'Done:' }),
+      h('ol', { 'aria-label': 'Finished publish stages' }, done.map(st =>
+        h('li', null, label(st.name) + ' ', h('span', { text: fmtDur(st.seconds) }))))) : '');
+}
+
+// One line about garbage collection for the run and idle cards: running now, or when the last one
+// finished, when the next is due and how long the last one took. Null when the exporter says nothing.
+function gcLine(running) {
+  const gc = snap && snap.gc;
+  if (!gc) return null;
+  if (gc.enabled === false) return h('p', { class: 'gc-line', text: 'Automatic garbage collection is off for this repository.' });
+  const parts = [];
+  if (gc.running && running) parts.push(h('span', { text: 'running now' }));
+  else {
+    const lastDone = gcLastFinished(gc);
+    if (lastDone) parts.push(h('span', null, 'last finished ', liveAgo(lastDone)));
+    else if (gc.last_finished_raw) parts.push(h('span', { text: 'last finished ' + gc.last_finished_raw }));
+    if (gc.next_due_at) {
+      const due = ts(gc.next_due_at);
+      parts.push(liveFn(el => {
+        const left = due - now();
+        const text = left > 0 ? 'next due in ' + fmtDur(left, true) : 'due at the next publish';
+        if (el.textContent !== text) el.textContent = text;
+      }));
+    } else if (gc.never_run) parts.push(h('span', { text: 'due at the next publish' }));
+  }
+  if (gc.last_duration_s) parts.push(h('span', { text: 'last took ' + fmtDur(gc.last_duration_s, true) }));
+  if (!parts.length) return null;
+  return h('p', { class: 'gc-line' }, h('span', { class: 'gc-line-head', text: 'Garbage collection: ' }), ...parts);
 }
 
 // How the image is being published, when the exporter says: a relink only changes a link.
@@ -1328,7 +1486,7 @@ function currentCard(sync, cur) {
       h('div', { class: 'meta-line' }, metas),
       pathNote(cur) || '',
       phaseSteps(cur.phase, cur.phases_ran, cur.path),
-      publishBlock(cur.publish) || '',
+      publishBlock(cur.publish, cur) || '',
       h('div', { class: 'hero-row' },
         h('div', null,
           h('div', { class: 'hero' }, cur.phase_started_at ? live('since', cur.phase_started_at) : live('since', cur.started_at)),
@@ -1354,7 +1512,7 @@ function currentCard(sync, cur) {
       h('div', { class: 'meta-line', text: cur && cur.publish
         ? 'All list entries have been processed; publishing the cleanup to CVMFS.'
         : 'All list entries have been processed; the final CVMFS publish follows.' }),
-      (cur && publishBlock(cur.publish)) || '',
+      (cur && publishBlock(cur.publish, cur)) || '',
       h('div', { class: 'hero-row' }, h('div', null, h('div', { class: 'hero' }, live('since', cur && cur.started_at)),
         h('div', { class: 'hero-caption' }, 'in cleanup', staleNote()))));
   }
@@ -1411,6 +1569,8 @@ function idleCard(sync) {
       liveFn(el => { const left = when - now(); el.textContent = left > 0 ? 'expected in ' + fmtDur(left) : 'is due now'; }),
       '. The timer starts a run ' + minutes + ' minutes after the previous run started, or right away if that has passed.'));
   }
+  const gcNote = gcLine(false);
+  if (gcNote) card.append(gcNote);
   return card;
 }
 
@@ -1420,6 +1580,7 @@ function idleCard(sync) {
 function etaState(sync, cur) {
   if (isStale()) return { kind: 'hidden' };
   if (sync.possibly_stuck) return { kind: 'stuck' };
+  if (cur && cur.publish && isGcStage(cur.publish.stage)) return { kind: 'gc' };
   if (cur && cur.phase === 'build' && cur.previous_build && cur.previous_build.build_s && cur.phase_started_at &&
       now() - ts(cur.phase_started_at) > cur.previous_build.build_s) return { kind: 'overrun' };
   if (sync.eta_s === undefined || sync.eta_s === null) return { kind: 'hidden' };
@@ -1436,7 +1597,8 @@ function etaBlock(sync, cur) {
     const value = st.kind === 'value';
     const fig = value ? (st.secs < 60 ? 'under 1m' : fmtDur(st.secs, true)) : 'unknown';
     const cap = value ? 'about this long left, not counting new builds'
-      : st.kind === 'stuck' ? 'time left' : 'time left, until the current build finishes';
+      : st.kind === 'stuck' ? 'time left' : st.kind === 'gc' ? 'time left, until garbage collection finishes'
+      : 'time left, until the current build finishes';
     if (figure.textContent !== fig) figure.textContent = fig;
     figure.classList.toggle('muted', !value);
     if (caption.textContent !== cap) caption.textContent = cap;
@@ -1466,7 +1628,8 @@ function runCard(sync, cur) {
       countCell('Images checked', p.checked, null),
       countCell('Built', p.built, 'built'),
       countCell('Linked', p.relinked, 'relinked'),
-      failedCell(p.failed, p.expand_failed)));
+      failedCell(p.failed, p.expand_failed)),
+    gcLine(true) || '');
   if (sync.eta_basis_run_id) {
     card.append(liveFn(el => {
       el.hidden = etaState(sync, cur).kind !== 'value';
@@ -2346,13 +2509,37 @@ function nodeHint() {
     h('code', { text: 'journalctl -u cvmfs-singularity-sync' }), '.');
 }
 
+// Garbage collection past its threshold. Its own text: GC is repository-wide, a restart throws its
+// work away, and these checks on the node tell a slow collection from a hung one.
+function gcStuckText(cur, gc) {
+  const limit = cur && cur.stuck_threshold_s;
+  const basis = cur && cur.stuck_basis === 'gc'
+    ? (gc.last_duration_s ? 'twice the last full collection, at least 2 hours' : 'with no full collection on record')
+    : 'the larger of 2 hours and 3× the last build';
+  return 'Garbage collection has run longer than ' + fmtDur(limit) + ', the alert threshold (' + basis + '). ' +
+    'It is repository-wide CVMFS maintenance, and the rest of the list waits until it ends. ' +
+    'Do not restart the sync: that throws away the collection\'s progress, and the next publish starts it over. ';
+}
+
+function gcStuckItem(cur) {
+  const gc = (snap && snap.gc) || {};
+  return alertItem('warning',
+    h('strong', { text: 'Garbage collection may be stuck. ' }), gcStuckText(cur, gc),
+    'On the node: ', h('code', { text: "pgrep -af 'swissknife.* gc'" }), ' shows whether it is running; read ',
+    h('code', { text: '/proc/<pid>/io' }), ' twice a minute apart (growing read_bytes means it is working); ',
+    h('code', { text: "journalctl -u cvmfs-singularity-sync | grep -- '-->'" }), ' lists the phases it has reached.');
+}
+
 // What needs a person: a stuck build, an interrupted or failed run, images that started failing
 // in the latest run. (Stale data and refresh failures have their own notices above the page.)
 function attentionItems() {
   const sync = snap.sync || {};
   const items = [];
   const cur = snap.current;
-  if ((sync.state === 'running' || sync.state === 'cleanup') && sync.possibly_stuck) {
+  const inGc = !!(cur && cur.publish && isGcStage(cur.publish.stage));
+  if ((sync.state === 'running' || sync.state === 'cleanup') && sync.possibly_stuck && inGc) {
+    items.push(gcStuckItem(cur));
+  } else if ((sync.state === 'running' || sync.state === 'cleanup') && sync.possibly_stuck) {
     items.push(alertItem('warning',
       h('strong', { text: 'Possibly stuck. ' }),
       'The current phase' + (cur && cur.image ? ' of ' + shortImage(cur.image) : '') + ' has run longer than ' +
