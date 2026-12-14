@@ -34,5 +34,14 @@ run `status/check_chartjs_sri.sh`, which fails if the hash is wrong.
 The page is about 156 KB (45 KB gzipped) plus about 75 KB gzipped for Chart.js, which the browser
 caches.
 
+**Garbage collection.** The repository has automatic garbage collection on (`CVMFS_AUTO_GC=true`):
+`cvmfs_server publish` runs it on the first publish once the last successful collection is older
+than `CVMFS_AUTO_GC_LAPSE` (default 1 day), and on this repository it takes hours. The dashboard
+shows it as "Garbage collection: marking unreferenced objects" (and so on) on whichever image is
+publishing. Do not restart the sync while it runs: CVMFS records a collection only when it
+succeeds, so a restart throws the work away and the next publish starts over. Check first with
+`pgrep -af 'swissknife.* gc'`. If you move GC to its own timer (`CVMFS_AUTO_GC=false`), it must
+never overlap a sync run, because the sync aborts any open transaction when it starts.
+
 See [docs/status-interface-design.md](docs/status-interface-design.md) for the design and the
 one-time setup steps.

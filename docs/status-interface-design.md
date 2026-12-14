@@ -167,7 +167,7 @@ A publish can take long for reasons unrelated to the image: committing catalogs,
 - stdout is read with `os.read` and written straight to `sys.stdout.buffer`, flushed, so the journal gets exactly the same bytes, progress dots included.
 - The bytes also go to `PublishOutputParser`, a pure class that finds the stage from the start of each line (lines may be split across reads) and counts the dots printed while processing changes (one per 100 items).
 - It returns what `os.system()` returned: 0, exit code times 256, or the signal number; 127 times 256 when the command is missing. The `cvmfs_server publish image=... seconds=... rc=...` line is unchanged.
-- The child is always waited for. On an exception the rest of its output is drained first, so it never blocks on a full pipe. While it runs, SIGINT and SIGQUIT are ignored (as `system()` does) and SIGTERM and SIGHUP are held and delivered again after the child exits, so the sync does not die while `cvmfs_server` writes to a pipe only the sync reads.
+- The child is always waited for. On an exception the rest of its output is drained first, so it never blocks on a full pipe. Once `cvmfs_server` has exited, the wrapper only takes what is already in the pipe (non-blocking reads until `EAGAIN` or end of file) and returns: a process it started may still hold stdout open, and waiting for end of file would hang the sync where `os.system()` used to return. While it runs, SIGINT and SIGQUIT are ignored (as `system()` does) and SIGTERM and SIGHUP are held and delivered again after the child exits, so the sync does not die while `cvmfs_server` writes to a pipe only the sync reads.
 - Following is best effort: a parser or recorder failure stops the following, never the publish or its output. `cvmfs_server publish -v` (one line per item) is not used: it would flood the journal.
 
 | Line starts with | Stage |
@@ -184,10 +184,30 @@ A publish can take long for reasons unrelated to the image: committing catalogs,
 | `Tagging ` | `tagging` |
 | `Flushing file system buffers` | `flushing` |
 | `Signing new manifest` | `signing` |
-| `Running automatic garbage collection` | `gc`, "Garbage collection" |
+| `Running automatic garbage collection` | `gc`, "Garbage collection" (the start of the collection) |
+| `  --> marking unreferenced objects [<time>]` | `gc_marking`, "GC: marking unreferenced objects" |
+| `  --> pruning excluded subtrees [<time>]` (partial replicas, newer releases) | `gc_pruning` |
+| `  --> sweeping unreferenced objects [<time>]` | `gc_sweeping`, "GC: sweeping unreferenced objects" |
+| `  --> done garbage collecting [<time>]` | `gc_finishing`, "GC: finishing" (recording `last_gc`) |
 | `Remounting newly created repository revision`, `Forcing remount` | `remounting` |
 
-The markers come from `cvmfs/server/cvmfs_server_publish.sh`, `cvmfs/swissknife_sync.cc` and `cvmfs/sync_mediator.cc` (checked against releases 2.9.4, 2.10.1, 2.11.0, 2.12.0, 2.13.0 and `devel`); other lines are ignored. Matching is loose so that older and newer releases work: case-insensitive, on the start of the message, after removing leading dots, bracketed tags and a `Swissknife Sync:` prefix (added in 2.12; older releases print `Processing changes...` without it). Progress dots seen before any "Processing changes" line also mean processing. During a quiet stage the wrapper still wakes every 5 seconds, so the recorded time of the last output lags by at most a few seconds.
+The markers come from `cvmfs/server/cvmfs_server_publish.sh`, `cvmfs/swissknife_sync.cc`, `cvmfs/sync_mediator.cc` and, for the `-->` lines of the garbage collection, `cvmfs/garbage_collection/garbage_collector_impl.h` (checked against releases 2.9.4, 2.10.1, 2.11.0, 2.12.0, 2.13.0 and `devel`); other lines are ignored. Matching is loose so that older and newer releases work: case-insensitive, on the start of the message, after removing leading dots, bracketed tags and a `Swissknife Sync:` prefix (added in 2.12; older releases print `Processing changes...` without it). Progress dots seen before any "Processing changes" line also mean processing. During a quiet stage the wrapper still wakes every 5 seconds, so the recorded time of the last output lags by at most a few seconds. A sync that runs older code records only `gc` for the whole collection; readers treat `gc` and every `gc_*` stage as garbage collection.
+
+### 4.8 Automatic garbage collection
+
+Garbage collection (GC) is repository-wide CVMFS maintenance: it deletes the files that no kept revision references any more. With `CVMFS_AUTO_GC=true` in the repository's `server.conf`, `cvmfs_server publish` runs it itself, after "Signing new manifest" and before remounting, on the first publish once the last successful collection (`last_gc` in `.cvmfs_status.json`) is older than `CVMFS_AUTO_GC_LAPSE` (default `1 day ago`, from `CVMFS_DEFAULT_AUTO_GC_LAPSE` in `cvmfs_server_coda.sh`, the same from 2.9 to 2.13). `CVMFS_AUTO_GC_TIMESPAN` says which revisions it keeps. So whichever image happens to publish then waits for it, and on `singularity.opensciencegrid.org` it takes hours: marking walks every catalog of every kept revision (named and automatic tags included) and prints nothing until it is done.
+
+- **Restarts throw the work away.** CVMFS writes `last_gc` only after a collection succeeds. If the sync is stopped or restarted during GC, the collection is lost, and the next publish starts it over from the beginning. Before restarting the sync, check that no collection is running: `pgrep -af 'swissknife.* gc'`.
+- **How often it runs** is `CVMFS_AUTO_GC_LAPSE`. A longer lapse means fewer collections (each one has more to sweep, but marking, the long part, depends on the number of kept revisions, not on the lapse).
+- **Moving GC out of the sync.** With `CVMFS_AUTO_GC=false`, GC can run from its own timer (`cvmfs_server gc`, which on a stratum 0 opens its own transaction). That timer must never overlap a sync run: `start_txn` in `cvmfs-singularity-sync` runs `cvmfs_server abort -f` when it finds a transaction open, which would abort the collection's transaction. Stop the sync timer for the duration, or put both behind one lock.
+- **Checks on the node** while a collection runs: `pgrep -af 'swissknife.* gc'` (the process and its age), two reads of `/proc/<pid>/io` a minute apart (a growing `read_bytes` means it is working), and `journalctl -u cvmfs-singularity-sync | grep -- '-->'` (the phases it has reached, with their times). The `cvmfs_server` syslog messages ("started garbage collection") did not show up under `journalctl -t cvmfs_server` on the production node, so nothing here depends on them.
+
+What the status interface does with it:
+
+- **Phases.** The recorder stores the GC phases as publish stages (section 4.7), so the page can say "Garbage collection: marking unreferenced objects", phase 1 of 3, and the time in this phase and in the whole collection.
+- **History.** A collection completed when its publish went on from a GC stage to `remounting` (CVMFS aborts the publish when GC fails, and a killed sync never records the stage). The reader derives the last few completed collections, with their phases and durations, from `publish_stages` (kept 30 days).
+- **Settings and `last_gc`.** The exporter reads the repository's `server.conf` (`--server-conf`, default `/etc/cvmfs/repositories.d/<repository>/server.conf`) as `KEY=value` lines, never as shell, for `CVMFS_AUTO_GC`, `CVMFS_AUTO_GC_LAPSE`, `CVMFS_AUTO_GC_TIMESPAN`, `CVMFS_UPSTREAM_STORAGE` and `CVMFS_STRATUM0`. Like `cvmfs_server`, it reads `.cvmfs_status.json` from the local upstream storage (`local,<tmp>,<dir>`) when there is one, else from `$CVMFS_STRATUM0` over HTTP with a 3 second timeout, and tries the other when the first fails. `last_gc` is `date --utc` output ("Sat Dec 12 12:13:19 UTC 2026"), parsed by hand so the exporter's locale does not matter; an unparsable value is passed through as text. The next due time is `last_gc` plus the lapse when the lapse is a simple "N unit(s) ago" (months and years have no fixed length and are not converted). All of this is best effort: any failure leaves fields out, never fails the export. `--no-gc-info` turns it off.
+- **"Possibly stuck" during GC.** The usual rule (2 hours, or 3 times the last build) would fire on every collection. While the publish is in a GC stage, the whole collection so far is compared with the last completed one instead: flagged past twice its duration, never before 2 hours. With no completed collection on record the limit is 12 hours: one on this repository ran for more than 5 hours before a restart killed it, so 12 hours leaves room for a normal collection while one that really hangs (and holds up every image after it) is still flagged within a working day. The constants are `GC_STUCK_FACTOR` and `GC_STUCK_NO_HISTORY_SECONDS` in `sync_status.py`.
 
 ## 5. The snapshot: `status.json`
 
@@ -251,7 +271,7 @@ Produced by `build_snapshot()`; about 25 KB raw (section 6.4). Only these fields
 Notes:
 
 - **Elapsed times are not stored**; the page computes them from start times so they tick between refreshes.
-- **`sync.state`**: `running`, `cleanup`, `idle` (with `last_run`, `next_run_at`), `aborted` (with `interrupted_reason`), or `unknown` (no runs yet). `sync.possibly_stuck` is set when the current phase has run longer than the larger of 2 hours and 3 times the last build of that image.
+- **`sync.state`**: `running`, `cleanup`, `idle` (with `last_run`, `next_run_at`), `aborted` (with `interrupted_reason`), or `unknown` (no runs yet). `sync.possibly_stuck` is set when the current phase has run longer than the larger of 2 hours and 3 times the last build of that image, or, while the publish is in garbage collection, when the collection has run longer than twice the last completed one (at least 2 hours; 12 hours with none on record; section 4.8).
 - **`next_run_at`** is estimated as the later of last start plus the timer interval and last finish. Runs usually outlast the 15 minute interval, so in practice the next run starts within the timer's 1 minute randomized delay and the idle state is brief.
 - **`eta_s`**: how long the remaining entries plus cleanup took in the previous completed run, minus time already spent on the current entry. New builds cannot be predicted, so it excludes them.
 - **`next`** shows at most five more tags of the wildcard in progress, then a `more_tags` item with the count of the rest, then the following list entries.
@@ -268,7 +288,9 @@ These additions are optional; a page that does not know them ignores them, and a
 - `current.phases_ran` (list) and `current.path` (`build`, `relink` or `unchanged`): which phases the current attempt actually ran, and how it is publishing the image. Absent from an older recorder, in which case the page draws every phase before the current one as done, as before.
 - `current.items_total`: entries in the built sandbox.
 - `current.publish`, for an image in the publish phase, and for `activity: cleanup` while its publish runs: `{"stage": "committing", "stage_started_at": ..., "last_output_at": ..., "items_done": 12300, "items_total": 48217, "stages": [{"name": "starting", "seconds": 2.1}, ...]}`. `items_done` comes from the progress dots (a lower bound, in steps of 100); `items_total` only for builds; `stages` are the stages already finished in this publish.
-- `stats.publish_stages_7d`: `{"image": [...], "cleanup": [...]}`, per stage in stage order: `{"stage", "n", "p50_s", "p90_s", "max_s", "total_s"}` over the last 7 days.
+- `stats.publish_stages_7d`: `{"image": [...], "cleanup": [...]}`, per stage in stage order: `{"stage", "n", "p50_s", "p90_s", "max_s", "total_s"}` over the last 7 days. Each GC phase is its own stage, so the `gc` row counts collections and `gc_marking` shows how long marking takes; data from older code has only `gc`, for the whole collection.
+- `current.publish.gc_started_at`: while the publish is in a GC stage, when the collection began. `current.stuck_basis`: `"gc"` when `possibly_stuck` and `stuck_threshold_s` follow the GC rule (section 4.8); absent for the usual rule.
+- `gc` (top level), automatic garbage collection, every field optional: `{"enabled": true, "lapse": "1 day ago", "lapse_default": true, "lapse_s": 86400, "timespan": "2 days ago", "last_finished_at": ..., "next_due_at": ..., "last_duration_s": 13345, "last_completed_at": ..., "last_phases": [{"name": "gc_marking", "seconds": 10810.2}, ...], "recent": [{"finished_at": ..., "duration_s": ...}], "running": true, "started_at": ..., "stage": "gc_marking", "threshold_s": 26690}`. `enabled`, `lapse*`, `timespan`, `last_finished_at` (or `last_finished_raw` when it could not be parsed, or `never_run`) and `next_due_at` come from the repository (section 4.8); `last_duration_s`, `last_completed_at`, `last_phases` and `recent` from the recorded publishes; `running`, `started_at`, `stage` and `threshold_s` describe the collection in progress. Absent when nothing is known.
 
 `entries.json` is the lookup file for the page's search field, built from the database in one indexed pass: `{"schema": 1, "generated_at": ..., "entries": [{"e": entry text, "n": position, "w": wildcard?, "t": [{"i": image, "p": CVMFS path, "o": last outcome, "c": last checked, "u": last built or linked, "f": failing since, "x": last error}]}]}`. `f` and `x` appear only while the latest result for the image is a failure. The exporter uploads it before `status.json`, with the same headers and gzip handling. The page fetches it lazily, only when someone searches, and caches it for 5 minutes. With about 590 entries and 1,700 images it is about 369 KB raw and about 34 KB gzipped (a few percent more per 100 images).
 
@@ -291,6 +313,8 @@ Next
   ...
 ```
 
+During garbage collection the publish lines add "garbage collection running for ..." and the reminder not to restart the sync, and `show` ends with a `GC` line: running, or when the last collection finished, when the next is due, how long the last one took and the lapse. `--server-conf PATH` (or `$STATUS_CVMFS_SERVER_CONF`) names the repository's `server.conf`; `--no-gc-info` skips reading it.
+
 Other subcommands: `recent [--all] [-n N]`, `runs [-n N]`, `image NAME` (one image's history), `json`. These open the database with SQLite's `mode=ro`. `export` also opens it read-write once a day to prune.
 
 ### 6.2 Dashboard
@@ -312,10 +336,12 @@ Content, top to bottom:
    - `entries_url` is followed only when it is an `http:` or `https:` URL on the same origin as the data URL and in the same directory as `status.json` or below it (other buckets on a path-style endpoint, `data:`, `blob:` and `file:` URLs are refused).
    - If the list cannot be refreshed after its 5 minutes (the fetch fails, or `entries_url` is gone from the data), the old list keeps answering and the search shows "Image list as of HH:MM" in local time.
 3. Banners: a refresh that failed after data was shown, data more than 5 minutes old, and a schema newer than the page knows.
-4. "Needs attention", only when something is abnormal: a possibly stuck phase, an interrupted run or one that ended with an error, images that started failing in the latest run.
+4. "Needs attention", only when something is abnormal: a possibly stuck phase, an interrupted run or one that ended with an error, images that started failing in the latest run. A garbage collection past its threshold has its own text: it is repository maintenance, a restart throws its work away, and the checks that work on the node (`pgrep -af 'swissknife.* gc'`, `/proc/<pid>/io` read twice a minute apart, `journalctl -u cvmfs-singularity-sync | grep -- '-->'`).
 5. The current state: "Current image" (name, source entry and tag position, phase steps, a live timer for the phase, total time on the image, and a meter comparing the build so far with the last build of the same image) with "Run #N" (elapsed, time left, entry progress bar, counts) while running; "Last run #N" when idle.
    - The phases are a numbered stepper, 1 Manifest, 2 Build, 3 Move, 4 Publish, joined by a line, so their order is visible (and spoken: "step 2 of 4"). Done is a filled circle, the current phase a blue ring with a bold label, a phase to come an empty circle. Phases the image did not need are "skipped" (dashed circle and line, label struck through, screen reader text), and a relink says "Already in CVMFS; updating the link for ...". With an older exporter every phase before the current one is drawn done.
    - During a publish (of an image, or at the end of the cleanup), under the steps: the stage, the time in it, "last output N s ago", for a build "about 12,300 of 48,000 items processed" with a bar, and the stages done with their durations. After 5 minutes without output it says it has been quiet, as information: garbage collection and catalog commits can be quiet for a long time, so silence alone raises no alarm (the usual "possibly stuck" threshold still applies). None of it is a live region.
+   - During garbage collection the publish block is about the collection: the GC phase as its heading ("Garbage collection: marking unreferenced objects"), "phase 1 of 3", the time in this phase and in the whole collection, a time axis like the build's (the last full collection as a tick, the "possibly stuck" threshold at the end), when the last collection finished, and a short explanation: repository-wide CVMFS maintenance, not caused by this image, run on the first publish once the last successful collection is older than the lapse; restarting the sync throws away its progress. The time left in the run card says "until garbage collection finishes". With an older exporter (only `gc`, no `gc` object) the heading is "Garbage collection" and the rest of the block shows what the data has.
+   - The run card (and the last run card when idle) has one line, "Garbage collection: last finished 23h ago · next due in 1h · last took 3h 42m" (or "running now"), when the exporter sends `gc`.
    - History has "Publish time by stage" (last 7 days) when the exporter sends it.
 6. "Up next" (grouped: the rest of the current wildcard, then later entries; when idle, "First up in the next run") and "Recently added to the list" with the time until each entry became available.
 7. "Recently published": images built or linked into CVMFS, with build, publish and size.
@@ -450,6 +476,8 @@ Upgrade order: for a schema bump, deploy a page that handles both versions first
 
 For the publish stages (database schema 2; `status.json` stays schema 1): install the new `sync_status.py`, `cvmfs-singularity-sync` and `cvmfs-sync-status` on the node together. The first writer to connect adds the columns; a run that was already going keeps writing the old columns only, and the new fields appear from the next run. Then merge the page.
 
+For the garbage collection display: install the new `sync_status.py`, `cvmfs-singularity-sync` and `cvmfs-sync-status`, and publish the new page (GitHub Pages: merge; S3: the exporter uploads it when it changes). The exporter picks up the new files on its next minute; the sync keeps its old code until its next run, and until then a running collection shows as one `gc` stage. Do not restart the sync to pick up the code while `pgrep -af 'swissknife.* gc'` shows a collection: let the run finish. The exporter (`User=bbockelm`) must be able to read `server.conf` and the repository's `.cvmfs_status.json` (both are normally world-readable); if it cannot, the GC fields that depend on them are left out.
+
 Security summary: no listening sockets on the sync node; S3 credentials live only in the exporter's environment file; viewers get static files with no API or query parameters, and the data URL is fixed at build time (no query-string override); the CORS rule allows read-only methods from one origin; the workflow gets the URL through `env:` and has minimal permissions; published fields are an allow-list with error text scrubbed.
 
 ## 8. Trying it locally
@@ -466,6 +494,13 @@ This is the S3-only layout: the page finds `status.json` next to itself. To try 
 ```
 python3 status/build_pages.py --allow-http --data-url http://127.0.0.1:5055/BUCKET/PREFIX/status.json --out /tmp/site
 python3 -m http.server -d /tmp/site 8000
+```
+
+For garbage collection, use one of the states `gc-marking`, `gc-first` (none completed on record), `gc-sweeping`, `gc-stuck` or `gc-old` (one `gc` stage, as older code records it), and `--gc-dir DIR` to also write a `server.conf` and `.cvmfs_status.json` for the exporter:
+
+```
+python3 status/demo_data.py --db /tmp/gc.sqlite --state gc-marking --gc-dir /tmp/gc
+./cvmfs-sync-status --db /tmp/gc.sqlite --no-liveness --server-conf /tmp/gc/server.conf export --out /tmp/public --no-prune
 ```
 
 `demo_data.py` replays 30 days of simulated runs through the real recorder API, using names from `docker_images.txt`. All of its data is simulated.
