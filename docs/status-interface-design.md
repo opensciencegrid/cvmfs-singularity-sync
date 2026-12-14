@@ -13,7 +13,7 @@ Give operators and image maintainers a read-only view of what the sync is doing:
 | What is next? | `next`: remaining tags of the current wildcard, then the following list entries |
 | What were the last several images? | `recent` (every check) and `recent_changes` (only images built or linked into CVMFS) |
 | How long did previous images take? | Per-image duration with a per-phase breakdown, plus "last build of this image took X" |
-| Summary statistics | Per-run counts, 24 h / 7 d / 30 d windows, daily series, slowest builds, failing images, time to publish for new entries |
+| Summary statistics | Per-run counts, 24 h / 7 d / 30 d windows, daily series, slowest publishes (without garbage collection) and builds, failing images, time to publish for new entries |
 
 ### Constraints
 
@@ -272,6 +272,8 @@ Produced by `build_snapshot()`; about 25 KB raw (section 6.4). Only these fields
                         "failed_checks": 240, "failing_images": 8},
                 "7d": {}, "30d": {}},
     "slowest_builds_7d": [{"image": "...", "build_s": 1865, "finished_at": "...", "compressed_bytes": 9100000000}],
+    "slowest_publishes_7d": [{"image": "...", "outcome": "built", "publish_s": 3430, "gc_s": 13327, "finished_at": "...",
+                              "compressed_bytes": 961994466, "items_total": 64547}],
     "most_rebuilt_30d": [{"image": "...", "builds": 6}],
     "new_entries": [{"entry": "...", "first_seen_at": "...", "first_published_at": "...", "time_to_publish_s": 1450}],
     "daily": [{"date": "2026-12-13", "built": 41, "relinked": 7, "runs": 19, "run_p50_s": 2398}]
@@ -299,6 +301,7 @@ These additions are optional; a page that does not know them ignores them, and a
 - `current.phases_ran` (list) and `current.path` (`build`, `relink` or `unchanged`): which phases the current attempt actually ran, and how it is publishing the image. Absent from an older recorder, in which case the page draws every phase before the current one as done, as before.
 - `current.items_total`: entries in the built sandbox.
 - `current.publish`, for an image in the publish phase, and for `activity: cleanup` while its publish runs: `{"stage": "committing", "stage_started_at": ..., "last_output_at": ..., "items_done": 12300, "items_total": 48217, "stages": [{"name": "starting", "seconds": 2.1}, ...]}`. `items_done` comes from the progress dots (a lower bound, in steps of 100); `items_total` only for builds; `stages` are the stages already finished in this publish.
+- `stats.slowest_publishes_7d`: the 5 image publishes of the last 7 days (built and linked images) that took longest, ranked by the image's own publish time: `publish_s` is the publish time without garbage collection, and `gc_s`, present only when the publish ran a collection, is the time of its GC stages (`gc` and every `gc_*`). CVMFS runs the collection inside a publish about once a day and it takes hours, so a list by total time would always start with those publishes, for a reason that has nothing to do with the image. Without recorded stages (data from before schema 2) `publish_s` is the whole publish. `compressed_bytes` and `items_total` (entries in the built sandbox, builds only) are present when known. The publish at the end of a run has no image and is not listed. `stats.slowest_builds_7d` is still sent, unchanged, for pages from before this field.
 - `stats.publish_stages_7d`: `{"image": [...], "cleanup": [...]}`, per stage in stage order: `{"stage", "n", "p50_s", "p90_s", "max_s", "total_s"}` over the last 7 days. Each GC phase is its own stage, so the `gc` row counts collections and `gc_marking` shows how long marking takes; data from older code has only `gc`, for the whole collection.
 - `current.publish.gc_started_at`: while the publish is in a GC stage, when the collection began. `current.stuck_basis`: `"gc"` when `possibly_stuck` and `stuck_threshold_s` follow the GC rule (section 4.8); absent for the usual rule.
 - `current.publish.recent` (schema 3 recorder), every field optional: `{"items": 4300, "window_s": 3600, "items_per_min": 71.7, "eta_s": 720, "items_changed_at": ..., "io_bytes": 1200000000, "io_window_s": 600, "io_changed_at": ...}`. `items`, `window_s`, `items_per_min` and `eta_s` only while processing changes; `io_*` only when the I/O signal works. `current.publish.last_movement_at`: the latest of the last output, the last item increase and the last I/O increase.
@@ -361,7 +364,8 @@ Content, top to bottom:
 6. "Up next" (grouped: the rest of the current wildcard, then later entries; when idle, "First up in the next run") and "Recently added to the list" with the time until each entry became available.
 7. "Recently published": images built or linked into CVMFS, with build, publish and size.
 8. "Failing images": last error under the name with its cause, how long it has failed and how many runs in a row, new failures first.
-9. History: "Statistics" tiles with a 24 h / 7 d / 30 d switch, the two charts below, "Slowest builds", "Rebuilt most often", "Recent runs" and "All recent checks". On phones these cards are disclosures, closed until opened.
+9. History: "Statistics" tiles with a 24 h / 7 d / 30 d switch, the two charts below, "Slowest publishes", "Rebuilt most often", "Recent runs" and "All recent checks". On phones these cards are disclosures, closed until opened.
+   - "Slowest publishes" (last 7 days) is a bar list of `stats.slowest_publishes_7d`: the short image name, a "Linked" chip for a link (its bar takes the Linked colour of the charts), the publish time without garbage collection, and a quiet line with the item count, the compressed size and, when the publish ran a collection, "plus 3h 42m of garbage collection". The tooltip has the full name, the CVMFS path, when it was published and the total time. When a row has a collection, a note under the list says that the times leave it out. The rows take part in the search filter. With an older exporter (no `slowest_publishes_7d`) the card is "Slowest builds", as before.
 10. Footer: refresh note, links (how to add an image, the image list, report a problem, the repository), a glossary of the terms, and where the data comes from.
 
 **Charts.** Images published per day (stacked built and linked, today's partial bar lighter with a dashed outline) and median run duration per day (a line with gaps for days without runs and the latest value at its end). They are drawn by Chart.js 4.6.3 (MIT license) from `https://cdn.jsdelivr.net/npm/chart.js@4.6.3/dist/chart.umd.min.js`, the only resource the page loads from anywhere else. The script tag is pinned to that version, carries a Subresource Integrity hash (`integrity="sha384-..."`, `crossorigin="anonymous"`) and is `async`, placed after the page script, so it never delays the first render. A viewer's browser fetches it from `cdn.jsdelivr.net`, and refuses it if the bytes do not match the hash. Nothing is vendored: no Chart.js file is in the repository, and there is no build step or package manager.
@@ -493,6 +497,8 @@ For the publish stages (database schema 2; `status.json` stays schema 1): instal
 
 For the garbage collection display: install the new `sync_status.py`, `cvmfs-singularity-sync` and `cvmfs-sync-status`, and publish the new page (GitHub Pages: merge; S3: the exporter uploads it when it changes). The exporter picks up the new files on its next minute; the sync keeps its old code until its next run, and until then a running collection shows as one `gc` stage. Do not restart the sync to pick up the code while `pgrep -af 'swissknife.* gc'` shows a collection: let the run finish. The exporter (`User=bbockelm`) must be able to read `server.conf` and the repository's `.cvmfs_status.json` (both are normally world-readable); if it cannot, the GC fields that depend on them are left out.
 
+For "Slowest publishes": install the new `sync_status.py` and `cvmfs-sync-status` (only the exporter reads the new field; the sync needs no restart), then merge the page. Either order works: the new page shows "Slowest builds" until `stats.slowest_publishes_7d` arrives, and an older page ignores the field.
+
 Security summary: no listening sockets on the sync node; S3 credentials live only in the exporter's environment file; viewers get static files with no API or query parameters, and the data URL is fixed at build time (no query-string override); the CORS rule allows read-only methods from one origin; the workflow gets the URL through `env:` and has minimal permissions; published fields are an allow-list with error text scrubbed.
 
 ## 8. Trying it locally
@@ -520,7 +526,7 @@ python3 status/demo_data.py --db /tmp/gc.sqlite --state gc-marking --gc-dir /tmp
 ./cvmfs-sync-status --db /tmp/gc.sqlite --no-liveness --server-conf /tmp/gc/server.conf export --out /tmp/public --no-prune
 ```
 
-`demo_data.py` replays 30 days of simulated runs through the real recorder API, using names from `docker_images.txt`. All of its data is simulated.
+`demo_data.py` replays 30 days of simulated runs through the real recorder API, using names from `docker_images.txt`. All of its data is simulated. In every state the last week has a few slow publishes for the "Slowest publishes" card: a build whose publish took far longer than the build, two links with long publishes, and a build whose publish also ran a garbage collection (except in `gc-first`, which has no collection on record).
 
 Tests: `python3 -m unittest discover -s tests -v` (needs `requests furl sqlitedict` for the sync integration test and `boto3 moto` for the S3 tests; each is skipped if missing; the dashboard tests need Node). CI runs them in `.github/workflows/status-tests.yml`, which also checks that the Chart.js integrity hash in the page matches the package on the npm registry (section 6.2).
 

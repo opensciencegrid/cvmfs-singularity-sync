@@ -11,7 +11,9 @@ The timeline is then shifted so that "now" is the real current time.
 
 States: running (an image mid-build), idle, stuck (a build far past its threshold), publish (a
 relink whose publish is in garbage collection), build-publish (a build whose publish is
-processing changes) and cleanup (the publish at the end of a run).
+processing changes) and cleanup (the publish at the end of a run).  In every state the last week
+has a few slow publishes: one much slower than its build, links with long publishes, and one that
+also ran a garbage collection.
     ./cvmfs-sync-status --db /tmp/demo.sqlite --no-liveness show
 
 All data is simulated; image names come from docker_images.txt.
@@ -148,8 +150,9 @@ class Simulator(object):
         registry, namespace, repo, _ = parse_image(entry)
         return '%s/%s/%s:%s' % (registry, namespace, repo, tag)
 
-    def publish(self, rec, clock, seconds, build=False, gc=False):
-        """Replay the stages of one cvmfs_server publish that takes about `seconds` in all.
+    def publish(self, rec, clock, seconds, build=False, gc=False, gc_s=None):
+        """Replay the stages of one cvmfs_server publish that takes about `seconds` in all, plus
+        a garbage collection of gc_s seconds when given.
 
         Uses its own random generator, so the rest of the simulation is the same with or without
         publish stages.
@@ -161,13 +164,15 @@ class Simulator(object):
             plan.append(('removing_tags', 0.3))
         plan += [('tagging', 0.04), ('flushing', 0.02), ('signing', 0.03)]
         daily = self.gc_every is not None and clock.t - self.last_gc > self.gc_every and clock.t < self.gc_until
-        if self.gc_every is None and (gc or r.random() < 0.03):
+        if self.gc_every is None and (gc or r.random() < 0.03) and not gc_s:
             plan.append(('gc', 2.0))
         weight = sum(w for _, w in plan) + 0.03
         for name, w in plan:
             rec.publish_stage(name)
             clock.advance(seconds * w / weight * r.uniform(0.8, 1.2))
-        if daily:
+        if gc_s:
+            self.collect_garbage(rec, clock, total=gc_s)
+        elif daily:
             self.collect_garbage(rec, clock)
         rec.publish_stage('remounting')
         clock.advance(seconds * 0.03 / weight * r.uniform(0.8, 1.2))
@@ -188,8 +193,10 @@ class Simulator(object):
     def image_size(self):
         return int(min(18e9, max(40e6, self.rng.lognormvariate(math.log(1.4e9), 1.0))))
 
-    def check(self, rec, clock, image, outcome, size=None, error=None, attempts=1, build_s=None):
-        """Replay one image the way the sync's retry loop calls the recorder."""
+    def check(self, rec, clock, image, outcome, size=None, error=None, attempts=1, build_s=None,
+              publish_s=None, gc_s=None):
+        """Replay one image the way the sync's retry loop calls the recorder.  publish_s and gc_s
+        replace the simulated publish time and add a garbage collection to the publish."""
         rng = self.rng
         rec.image_start(image)
         last_error = None
@@ -219,12 +226,14 @@ class Simulator(object):
                 rec.note('relinked')
                 rec.note('built')
                 rec.phase('publish')
-                self.publish(rec, clock, 15 + size / rng.uniform(40e6, 80e6), build=True)
+                simulated = 15 + size / rng.uniform(40e6, 80e6)
+                self.publish(rec, clock, simulated if publish_s is None else publish_s, build=True, gc_s=gc_s)
                 rec.phase_done()
             elif outcome == 'relinked':
                 rec.note('relinked')
                 rec.phase('publish')
-                self.publish(rec, clock, rng.uniform(12, 45))
+                simulated = rng.uniform(12, 45)
+                self.publish(rec, clock, simulated if publish_s is None else publish_s, gc_s=gc_s)
                 rec.phase_done()
             else:
                 rec.note('unchanged')
@@ -278,8 +287,10 @@ class Simulator(object):
                         return 'aborted', image
                     size = None
                     if image in forced:
-                        outcome, build_s = forced[image]
-                        self.check(rec, clock, image, outcome, size=self.image_size(), build_s=build_s)
+                        # (outcome, build_s) or (outcome, build_s, publish_s, gc_s)
+                        outcome, build_s, publish_s, gc_s = (tuple(forced[image]) + (None, None))[:4]
+                        self.check(rec, clock, image, outcome, size=self.image_size(), build_s=build_s,
+                                   publish_s=publish_s, gc_s=gc_s)
                         continue
                     if image in self.persistent:
                         self.check(rec, clock, image, 'failed', error=self.persistent[image], attempts=3)
@@ -488,6 +499,21 @@ def main():
     # The collection in progress at the end is due because the last one is a day old.
     if args.state in GC_STATES:
         sim.gc_until = horizon - 0.95 * DAY
+    # Slow publishes in the last week, as on the real node, where cvmfs_server publish takes far
+    # longer than the build: one much slower than its build, two links whose publish took long, and
+    # a build whose publish also ran a garbage collection (the daily collections land in short
+    # publishes, which the card does not list; gc-first has no collection on record).  The images
+    # are picked with their own generator.
+    plain = [e for e in all_entries if '*' not in e and e not in late_days and e != target_entry]
+    plain = [e for e in plain if sim.full(e, parse_image(e)[3]) not in sim.persistent
+             and sim.full(e, parse_image(e)[3]) != sim.recent_failure[0]]
+    slow_entries = random.Random(args.seed + 2).sample(plain, 4)
+    slow_publishes = [
+        (args.days - 6.2, slow_entries[0], ('built', 1520.0, 9240.0, None)),
+        (args.days - 4.4, slow_entries[1], ('relinked', None, 2830.0, None)),
+        (args.days - 2.7, slow_entries[2], ('built', 640.0, 3400.0, None if args.state == 'gc-first' else 3.7 * 3600)),
+        (args.days - 0.8, slow_entries[3], ('relinked', None, 1350.0, None)),
+    ]
     run_no = 0
     forced_done = aborted_done = False
     last_start = last_end = None
@@ -502,6 +528,9 @@ def main():
         if not forced_done and elapsed_days >= args.days - 9:
             forced[target_image] = ('built', 1865.0)
             forced_done = True
+        while slow_publishes and elapsed_days >= slow_publishes[0][0]:
+            _, entry, spec = slow_publishes.pop(0)
+            forced[sim.full(entry, parse_image(entry)[3])] = spec
         abort_at = None
         if not aborted_done and elapsed_days >= args.days - 4:
             abort_at = int(len(entries) * 0.42)
