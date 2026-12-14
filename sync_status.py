@@ -772,7 +772,9 @@ def run_publish(argv, recorder=None, out=None, clock=time.time, poll_seconds=5.0
         finally:
             # Drain whatever is left so the child never blocks on a full pipe, then reap it.
             try:
-                _drain_after_exit(proc, fd, sink, parse)
+                # The stages in what is left count too: a publish that ends quickly often leaves its
+                # last lines (tagging, signing, remounting) for here.
+                _drain_after_exit(proc, fd, sink, lambda data: report(parse(data)))
             except OSError:
                 pass
             proc.stdout.close()

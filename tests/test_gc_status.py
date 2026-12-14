@@ -612,5 +612,85 @@ class LingeringChildTest(FakeServer, unittest.TestCase):
         self.assertLess(took, 12)
 
 
+# Every stage line in one write, then exit at once: the whole output can still be in the pipe when
+# the wrapper sees the child has exited.
+QUICK_CVMFS_SERVER = r'''#!/bin/sh
+printf "Using auto tag 'x'\nProcessing changes...\nCommitting file catalogs...\nTagging x\nSigning new manifest\nRunning automatic garbage collection\n  --> marking unreferenced objects [x]\n  --> sweeping unreferenced objects [x]\n  --> done garbage collecting [x]\nRemounting newly created repository revision\n"
+'''
+QUICK_STAGES = ['starting', 'processing', 'committing', 'tagging', 'signing', 'gc', 'gc_marking',
+                'gc_sweeping', 'gc_finishing', 'remounting']
+
+
+class OutputAfterExitTest(FakeServer, unittest.TestCase):
+    """Stages printed just before cvmfs_server exits are recorded, even when the wrapper only reads
+    them after it has seen the exit."""
+
+    def setUp(self):
+        FakeServer.setUp(self)
+        path = os.path.join(self.bin, 'cvmfs_server')
+        with open(path, 'w') as fp:
+            fp.write(QUICK_CVMFS_SERVER)
+        os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR)
+
+    def test_stages_left_in_the_pipe_after_exit_are_reported(self):
+        real_select = sync_status.select.select
+        for _ in range(10):
+            calls = [0]
+
+            def late_select(r, w, x, timeout=None):
+                # The first wait comes back empty, after the child has printed everything and
+                # exited: the wrapper sees the exit with all of the output still in the pipe.
+                calls[0] += 1
+                if calls[0] == 1:
+                    time.sleep(0.3)
+                    return [], [], []
+                return real_select(r, w, x, timeout)
+
+            log = CallLog()
+            out = BytesOut()
+            with mock.patch.object(sync_status.select, 'select', side_effect=late_select):
+                rc = sync_status.run_publish(self.argv, log, out=out, poll_seconds=0.05)
+            self.assertEqual(rc, 0)
+            self.assertTrue(out.buffer.getvalue().endswith(b'Remounting newly created repository revision\n'))
+            self.assertEqual(log.stages(), QUICK_STAGES)
+            self.assertEqual(log.calls[-1], ('done',))
+
+    def test_real_recorder_gets_the_collection(self):
+        # The same through the recorder: the GC history depends on seeing remounting after GC.
+        base = Base('run')
+        base.setUp()
+        try:
+            rec = base.recorder()
+            rec.start_run('list', ['x:latest'])
+            rec.entry(0)
+            rec.image_start(HUB + '/library/x:latest')
+            rec.attempt(1)
+            rec.phase('publish')
+            real_select = sync_status.select.select
+            calls = [0]
+
+            def late_select(r, w, x, timeout=None):
+                calls[0] += 1
+                if calls[0] == 1:
+                    time.sleep(0.3)
+                    return [], [], []
+                return real_select(r, w, x, timeout)
+
+            with mock.patch.object(sync_status.select, 'select', side_effect=late_select):
+                self.assertEqual(sync_status.run_publish(self.argv, rec, out=BytesOut(), poll_seconds=0.05), 0)
+            rec.phase_done()
+            rec.image_end(0)
+            rec.finish_run(0)
+            stages = [r['stage'] for r in base.rows("SELECT stage FROM publish_stages ORDER BY started_at, id")]
+            self.assertEqual(stages, QUICK_STAGES)
+            conn = sync_status.connect(base.db, readonly=True)
+            try:
+                self.assertEqual(len(sync_status.gc_history(conn)), 1)
+            finally:
+                conn.close()
+        finally:
+            base.tearDown()
+
+
 if __name__ == '__main__':
     unittest.main()
