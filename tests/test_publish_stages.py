@@ -463,7 +463,7 @@ class RecorderStagesTest(Base):
         for old_row, new_row in zip(before, after):
             self.assertEqual(old_row, {k: new_row[k] for k in old_row})
             self.assertIsNone(new_row['phases_ran'])
-        self.assertEqual(self.rows("SELECT value FROM meta WHERE key = 'schema_version'")[0]['value'], '2')
+        self.assertEqual(self.rows("SELECT value FROM meta WHERE key = 'schema_version'")[0]['value'], str(sync_status.SCHEMA_VERSION))
         rec.entry(0)
         self.image(rec, HUB + '/library/ubuntu:latest', 'relinked', publish=3)
         rec.finish_run(0)

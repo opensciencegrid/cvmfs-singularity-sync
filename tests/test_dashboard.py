@@ -944,7 +944,7 @@ class DashboardPublishStagesTest(unittest.TestCase):
         self.assertEqual([tuple(p) for p in page], list(sync_status.PUBLISH_STAGES))
 
     def test_publish_block_is_quiet_and_optional(self):
-        body = function_body(self.script, 'function publishBlock(pub)')
+        body = function_body(self.script, 'function publishBlock(pub, cur)')
         # Nothing in it is announced: no live region, the ticking times are plain live text.
         self.assertNotIn('aria-live', body)
         self.assertNotIn("role: 'status'", body)
@@ -954,9 +954,9 @@ class DashboardPublishStagesTest(unittest.TestCase):
         self.assertNotIn('critical', body)
         self.assertIn('PUBLISH_QUIET_S', body)
         current = function_body(self.script, 'function currentCard(sync, cur)')
-        self.assertIn('publishBlock(cur.publish)', current)
+        self.assertIn('publishBlock(cur.publish, cur)', current)
         self.assertIn('phaseSteps(cur.phase, cur.phases_ran, cur.path)', current)
-        self.assertIn('(cur && publishBlock(cur.publish))', current)   # the cleanup publish
+        self.assertIn('(cur && publishBlock(cur.publish, cur))', current)   # the cleanup publish
         # The skipped look has screen reader text, like "done".
         steps = function_body(self.script, 'function phaseSteps(phase, ran, path)')
         self.assertIn("', ' + states[i]", steps)
@@ -967,3 +967,220 @@ class DashboardPublishStagesTest(unittest.TestCase):
         self.assertIn('.step.skipped', self.html)
         # The History card only appears when the exporter sends the statistics.
         self.assertIn("if (!data) return null;", function_body(self.script, 'function publishTimeCard()'))
+
+
+class DashboardGarbageCollectionTest(unittest.TestCase):
+    """Automatic garbage collection on the page: the helpers (run in node) and the wiring."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.html = read_page()
+        cls.script = script_of(cls.html)
+
+    def run_node(self, body):
+        node = shutil.which('node')
+        if not node:
+            self.skipTest('node is not installed')
+        s = self.script
+
+        def block(start):
+            begin = s.index(start)
+            return s[begin:s.index(';\n', begin) + 1]
+
+        parts = [
+            block('const GC_PHASES ='),
+            block('const GC_PHASE_TEXT ='),
+            block('const ts ='),
+            function_body_text(s, 'function fmtDur(sec, short)'),
+            function_body_text(s, 'function isGcStage(name)'),
+            function_body_text(s, 'function isoOf(sec)'),
+            function_body_text(s, 'function gcStart(pub)'),
+            function_body_text(s, 'function gcStep(pub)'),
+            function_body_text(s, 'function gcEvery(gc)'),
+            function_body_text(s, 'function gcLastFinished(gc)'),
+            function_body_text(s, 'function gcWhyText(gc)'),
+            function_body_text(s, 'function gcStuckText(cur, gc)'),
+        ]
+        res = subprocess.run([node, '-e', '\n'.join(parts) + '\n' + body], stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, universal_newlines=True, timeout=30)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return __import__('json').loads(res.stdout)
+
+    def test_helpers(self):
+        out = self.run_node("""console.log(JSON.stringify({
+          stages: ['gc', 'gc_marking', 'gc_sweeping', 'gc_some_new', 'signing', 'garbage', null].map(isGcStage),
+          given: gcStart({ stage: 'gc_marking', gc_started_at: '2026-12-13T21:57:59Z', stage_started_at: '2026-12-13T21:58:01Z' }),
+          derived: gcStart({ stage: 'gc_sweeping', stage_started_at: '2026-12-14T01:00:00Z',
+            stages: [{ name: 'signing', seconds: 0.2 }, { name: 'gc', seconds: 2 }, { name: 'gc_marking', seconds: 3600 }] }),
+          oldOnly: gcStart({ stage: 'gc', stage_started_at: '2026-12-13T21:57:59Z', stages: [{ name: 'signing', seconds: 0.2 }] }),
+          none: gcStart({ stage: 'gc' }),
+          marking: gcStep({ stage: 'gc_marking', stages: [] }),
+          sweeping: gcStep({ stage: 'gc_sweeping', stages: [{ name: 'gc_marking' }] }),
+          pruned: gcStep({ stage: 'gc_sweeping', stages: [{ name: 'gc_marking' }, { name: 'gc_pruning' }] }),
+          start: gcStep({ stage: 'gc' }),
+          every: [gcEvery({ lapse: '1 day ago' }), gcEvery({ lapse: '12 hours ago' }), gcEvery({})],
+          lastRepo: gcLastFinished({ last_finished_at: 'a', last_completed_at: 'b' }),
+          lastSync: gcLastFinished({ last_completed_at: 'b' }),
+          why: gcWhyText({ lapse: '12 hours ago' }),
+          stuckHist: gcStuckText({ stuck_threshold_s: 25200, stuck_basis: 'gc' }, { last_duration_s: 12600 }),
+          stuckNone: gcStuckText({ stuck_threshold_s: 43200, stuck_basis: 'gc' }, {}),
+          stuckOld: gcStuckText({ stuck_threshold_s: 7200 }, {}),
+          iso: isoOf(1797077599),
+        }));""")
+        self.assertEqual(out['stages'], [True, True, True, True, False, False, False])
+        self.assertEqual(out['given'], 1797199079)
+        self.assertEqual(out['derived'], 1797210000 - 3602)
+        self.assertEqual(out['oldOnly'], 1797199079)
+        self.assertIsNone(out['none'])
+        self.assertEqual(out['marking'], {'n': 1, 'of': 3})
+        self.assertEqual(out['sweeping'], {'n': 2, 'of': 3})
+        self.assertEqual(out['pruned'], {'n': 3, 'of': 4})
+        self.assertIsNone(out['start'])
+        self.assertEqual(out['every'], ['1 day', '12 hours', '1 day'])
+        self.assertEqual((out['lastRepo'], out['lastSync']), ('a', 'b'))
+        self.assertIn('not caused by this image', out['why'])
+        self.assertIn('older than 12 hours', out['why'])
+        self.assertIn('Restarting the sync throws away its progress', out['why'])
+        self.assertIn('7h', out['stuckHist'])
+        self.assertIn('twice the last full collection, at least 2 hours', out['stuckHist'])
+        self.assertIn('with no full collection on record', out['stuckNone'])
+        self.assertIn('3× the last build', out['stuckOld'])          # an export from before this change
+        self.assertIn('Do not restart the sync', out['stuckNone'])
+        self.assertEqual(out['iso'], '2026-12-12T12:13:19Z')
+
+    def test_labels_and_phases_match_the_recorder(self):
+        import sys
+        sys.path.insert(0, ROOT)
+        import sync_status
+        out = self.run_node('console.log(JSON.stringify(GC_PHASES));')
+        self.assertEqual(['gc'] + out, list(sync_status.GC_STAGES))
+
+    def test_wiring(self):
+        s = self.script
+        self.assertIn('if (isGcStage(pub.stage)) return gcBlock(pub, cur);',
+                      function_body(s, 'function publishBlock(pub, cur)'))
+        block = function_body(s, 'function gcBlock(pub, cur)')
+        self.assertIn("'Garbage collection: ' + phase", block)
+        self.assertIn("' in this phase'", block)
+        self.assertIn("' in garbage collection'", block)
+        self.assertIn('gcWhyText(gc)', block)
+        self.assertNotIn('aria-live', block)
+        # The attention item has its own GC text and the checks that work on the node.
+        items = function_body(s, 'function attentionItems()')
+        self.assertIn('gcStuckItem(cur)', items)
+        item = function_body(s, 'function gcStuckItem(cur)')
+        for text in ("pgrep -af 'swissknife.* gc'", '/proc/<pid>/io', "journalctl -u cvmfs-singularity-sync | grep -- '-->'"):
+            self.assertIn(text, item)
+        # The run and idle cards carry the one-line summary; the estimate knows about GC.
+        self.assertIn('gcLine(true)', function_body(s, 'function runCard(sync, cur)'))
+        self.assertIn('gcLine(false)', function_body(s, 'function idleCard(sync)'))
+        self.assertIn("kind: 'gc'", function_body(s, 'function etaState(sync, cur)'))
+        self.assertIn('if (!gc) return null;', function_body(s, 'function gcLine(running)'))
+        self.assertIn('<dt>Garbage collection</dt>', self.html)
+
+
+class DashboardProgressTest(unittest.TestCase):
+    """The recent rate, the I/O line, the moving stripe and the slow state (helpers run in node)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.html = read_page()
+        cls.script = script_of(cls.html)
+        cls.css = css_of(cls.html)
+
+    def run_node(self, body):
+        node = shutil.which('node')
+        if not node:
+            self.skipTest('node is not installed')
+        s = self.script
+
+        def block(start):
+            begin = s.index(start)
+            return s[begin:s.index(';\n', begin) + 1]
+
+        parts = [
+            "const NONE = '-'; const nf = new Intl.NumberFormat('en-US');",
+            "let CLOCK = 1797210000, STALE = false;",
+            "function now() { return CLOCK; } function isStale() { return STALE; }",
+            block('const fmtNum ='),
+            block('const ts ='),
+            block('const MOVING_RECENT_S ='),
+            block('const STUCK_QUIET_S ='),
+            function_body_text(s, 'function fmtDur(sec, short)'),
+            function_body_text(s, 'function fmtBytes(n)'),
+            function_body_text(s, 'function movedRecently(iso)'),
+            function_body_text(s, 'function windowText(sec)'),
+            function_body_text(s, 'function rateText(recent)'),
+            function_body_text(s, 'function ioText(recent)'),
+            function_body_text(s, 'function slowDetail(cur)'),
+        ]
+        res = subprocess.run([node, '-e', '\n'.join(parts) + '\n' + body], stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, universal_newlines=True, timeout=30)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return __import__('json').loads(res.stdout)
+
+    def test_texts(self):
+        out = self.run_node("""console.log(JSON.stringify({
+          hour: rateText({ items: 4300, window_s: 3600, items_per_min: 71.7 }),
+          short: rateText({ items: 2300, window_s: 23 * 60 + 10, items_per_min: 99.2 }),
+          slowRate: rateText({ items: 0, window_s: 900, items_per_min: 0 }),
+          noRate: rateText({ items: 100, window_s: 60 }),
+          old: [rateText(undefined), rateText({}), ioText(undefined), ioText({ items: 3 })],
+          io: ioText({ io_bytes: 1.2e9, io_window_s: 600 }),
+          ioNothing: ioText({ io_bytes: 0, io_window_s: 610 }),
+        }));""")
+        self.assertEqual(out['hour'], 'Processed 4,300 items in the last hour (about 72 a minute)')
+        self.assertEqual(out['short'], 'Processed 2,300 items in the last 23 min (about 99 a minute)')
+        self.assertEqual(out['slowRate'], 'Processed 0 items in the last 15 min (less than 1 a minute)')
+        self.assertEqual(out['noRate'], 'Processed 100 items in the last 1 min')
+        self.assertEqual(out['old'], [None, None, None, None])
+        self.assertEqual(out['io'], 'cvmfs_server read and wrote 1.2\u00a0GB in the last 10 min')
+        self.assertEqual(out['ioNothing'], 'cvmfs_server read and wrote nothing in the last 10 min')
+
+    def test_moved_recently(self):
+        out = self.run_node("""console.log(JSON.stringify({
+          fresh: movedRecently(isoAgo(60)), old: movedRecently(isoAgo(600)), none: movedRecently(undefined),
+          stale: (STALE = true, movedRecently(isoAgo(60))),
+        }));
+        function isoAgo(sec) { return new Date((CLOCK - sec) * 1000).toISOString(); }""")
+        self.assertEqual(out, {'fresh': True, 'old': False, 'none': False, 'stale': False})
+
+    def test_slow_detail(self):
+        out = self.run_node("""console.log(JSON.stringify([
+          slowDetail({ slow: { reason: 'items' }, publish: { recent: { items: 4300, window_s: 3600 } } }),
+          slowDetail({ slow: { reason: 'io' }, publish: { recent: { io_bytes: 2.1e9, io_window_s: 600 } } }),
+          slowDetail({ slow: { reason: 'output', last_movement_at: new Date((CLOCK - 300) * 1000).toISOString() }, publish: {} }),
+        ]));""")
+        self.assertEqual(out[0], '4,300 items in the last hour.')
+        self.assertEqual(out[1], 'cvmfs_server read and wrote 2.1\u00a0GB in the last 10 min.')
+        self.assertEqual(out[2], 'the last sign of progress was 5m ago.')
+
+    def test_wiring(self):
+        s = self.script
+        block = function_body(s, 'function publishBlock(pub, cur)')
+        self.assertIn('meterFill(items.frac, pub.recent && pub.recent.items_changed_at)', block)
+        self.assertIn("pub.stage === 'processing' ? rateLine(pub.recent) : null", block)
+        self.assertIn("pub.stage !== 'processing' ? ioLine(pub.recent) : null", block)
+        self.assertIn('ioLine(pub.recent)', function_body(s, 'function gcBlock(pub, cur)'))
+        # The stripe is an attribute the clock maintains, not a rebuild, and nothing is announced.
+        self.assertIn("'data-moving'", s[s.index('const TICKED_ATTRS'):s.index('\n', s.index('const TICKED_ATTRS'))])
+        for name in ('function meterFill(frac, changedAt)', 'function ioLine(recent)', 'function rateLine(recent)'):
+            self.assertNotIn('aria-live', function_body(s, name))
+        # Slow is running, not the orange "possibly stuck", and its note is information.
+        signal = function_body(s, 'function currentSignal()')
+        self.assertIn("label: 'Running · slower than usual'", signal)
+        self.assertLess(signal.index('sync.possibly_stuck'), signal.index('sync.slow'))
+        self.assertIn("alertItem('info'", function_body(s, 'function slowItem(cur)'))
+        self.assertIn('Taking longer than usual but still moving: ', function_body(s, 'function slowItem(cur)'))
+        items = function_body(s, 'function attentionItems()')
+        self.assertIn('slowItem(cur)', items)
+        self.assertIn('quietNote(cur)', items)
+        self.assertIn('quietNote(cur)', function_body(s, 'function gcStuckItem(cur)'))
+        # Older data: nothing new appears without the fields.
+        self.assertIn('if (t === null || !(cur.quiet_s >= 0)) return null;', function_body(s, 'function quietNote(cur)'))
+
+    def test_motion_css(self):
+        self.assertIn('.meter > div[data-moving="1"]', self.css)
+        self.assertIn('animation: moving-stripe', self.css)
+        reduced = self.css[self.css.index('@media (prefers-reduced-motion: reduce) {\n    .meter'):]
+        self.assertIn('animation: none; background-image: none;', reduced[:300])

@@ -11,7 +11,9 @@ adds a dependency to the sync itself.  Recording is best effort: no
 StatusRecorder method ever raises.
 """
 
+import calendar
 import contextlib
+import fcntl
 import fnmatch
 import functools
 import hashlib
@@ -29,7 +31,7 @@ import threading
 import time
 from urllib.parse import quote
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 SNAPSHOT_SCHEMA = 1
 ENTRIES_SCHEMA = 1
 
@@ -50,10 +52,47 @@ DEFAULT_REGISTRY = 'registry.hub.docker.com'
 
 # A phase running longer than this (or 3x the previous build) is flagged.
 STUCK_MIN_SECONDS = 2 * 3600
+# While the publish is in automatic garbage collection, the whole collection is compared with the
+# last one that completed instead: flagged past GC_STUCK_FACTOR times its duration, but never
+# before STUCK_MIN_SECONDS.  A collection walks every catalog of every kept revision, so on a big
+# repository it takes hours, and its length depends on the repository, not on the image being
+# published.  With no completed collection on record the limit is GC_STUCK_NO_HISTORY_SECONDS:
+# on singularity.opensciencegrid.org one ran for more than 5 hours (and was then killed), so 12
+# hours leaves room for a normal one, while a collection that really hangs (and holds up every
+# image after it) is still flagged within a working day.
+GC_STUCK_FACTOR = 2
+GC_STUCK_NO_HISTORY_SECONDS = 12 * 3600
+# Completed collections listed in status.json (gc.recent).
+GC_HISTORY_KEEP = 5
+# CVMFS_DEFAULT_AUTO_GC_LAPSE in cvmfs_server_coda.sh (the same from CVMFS 2.9 to 2.13).
+DEFAULT_AUTO_GC_LAPSE = '1 day ago'
+# Reading .cvmfs_status.json over HTTP gives up after this long.
+GC_STATUS_TIMEOUT = 3.0
 # After this many internal errors the recorder turns itself off for the run.
 MAX_RECORDER_ERRORS = 20
 # Publish progress (items processed, time of the last output) is written at most this often.
 PUBLISH_PROGRESS_SECONDS = 5.0
+# While a publish runs, (time, items processed, bytes of I/O) is sampled at most this often, and
+# only when something moved, so a rate over the last hour needs at most 60 rows.
+PUBLISH_SAMPLE_SECONDS = 60.0
+# Samples are kept this long while the publish runs (the rate looks back one hour), and are
+# deleted when it ends.
+KEEP_PUBLISH_SAMPLES_SECONDS = 2 * 3600
+# The rate of items processed is taken over this long (or since the stage began, if shorter), and
+# the I/O over this long: long enough to smooth the bursts of a publish, short enough to follow it.
+PUBLISH_RATE_WINDOW_SECONDS = 3600
+PUBLISH_IO_WINDOW_SECONDS = 600
+# The I/O of cvmfs_server and everything it started (rchar + wchar from /proc/<pid>/io) is read at
+# most this often.  rchar, not read_bytes: GC marking reads catalogs that are mostly in the page
+# cache (41 GB rchar against 11 MB read_bytes on the production node).
+PUBLISH_IO_SAMPLE_SECONDS = 60.0
+# A phase past its "possibly stuck" threshold is only flagged when nothing has moved (no new
+# items, no output, no I/O) for this long; while something moves it is "slow" instead.  15
+# minutes: the dots come every 100 items, and with the I/O signal even GC marking moves every
+# minute, but some stages (committing catalogs, removing tags) can be silent for several minutes
+# while they work.  Without any movement signal (the build phase, older data) the time rule alone
+# still applies.
+STUCK_QUIET_SECONDS = 15 * 60
 # Finished publish stages are kept this long: enough for the statistics.
 KEEP_PUBLISH_STAGES_DAYS = 30
 
@@ -135,6 +174,19 @@ CREATE TABLE IF NOT EXISTS publish_stages (
 CREATE INDEX IF NOT EXISTS publish_stages_image ON publish_stages(image_run_id);
 CREATE INDEX IF NOT EXISTS publish_stages_run   ON publish_stages(run_id, started_at);
 
+-- Progress of the publish in progress, sampled (schema 3): for the recent rate and "still moving".
+-- image_run_id is NULL for the publish at the end of the cleanup.  Deleted when the publish ends.
+CREATE TABLE IF NOT EXISTS publish_samples (
+  id           INTEGER PRIMARY KEY,
+  run_id       INTEGER NOT NULL,
+  image_run_id INTEGER,
+  t            REAL NOT NULL,
+  stage        TEXT,
+  items_done   INTEGER,
+  io_bytes     INTEGER                   -- rchar + wchar of cvmfs_server and its descendants
+);
+CREATE INDEX IF NOT EXISTS publish_samples_pub ON publish_samples(run_id, image_run_id, t);
+
 CREATE TABLE IF NOT EXISTS entry_first_seen (
   entry              TEXT PRIMARY KEY,
   first_seen_at      REAL,
@@ -163,6 +215,14 @@ ADDED_COLUMNS = (
     ('runs', 'pub_stage_started_at', 'REAL'),
     ('runs', 'pub_last_output_at', 'REAL'),
     ('runs', 'pub_items_done', 'INTEGER'),
+    # When the publish last made progress (schema 3): the item count went up, and the I/O (bytes
+    # read and written by cvmfs_server and its descendants, when /proc allows) and when it went up.
+    ('image_runs', 'pub_items_changed_at', 'REAL'),
+    ('image_runs', 'pub_io_bytes', 'INTEGER'),
+    ('image_runs', 'pub_io_changed_at', 'REAL'),
+    ('runs', 'pub_items_changed_at', 'REAL'),
+    ('runs', 'pub_io_bytes', 'INTEGER'),
+    ('runs', 'pub_io_changed_at', 'REAL'),
 )
 
 
@@ -204,7 +264,7 @@ def migrate(conn):
 
 def schema_complete(conn):
     """True if the database has every column and table this code writes."""
-    if not _has_table(conn, 'publish_stages'):
+    if not _has_table(conn, 'publish_stages') or not _has_table(conn, 'publish_samples'):
         return False
     tables = {}
     for table, column, _ in ADDED_COLUMNS:
@@ -366,6 +426,16 @@ def _read_boot_id():
         return None
 
 
+def _parse_iso(text):
+    """Epoch seconds from an _iso() string, else None."""
+    if not text:
+        return None
+    try:
+        return calendar.timegm(time.strptime(text, '%Y-%m-%dT%H:%M:%SZ'))
+    except (ValueError, TypeError):
+        return None
+
+
 def _iso(ts):
     if ts is None:
         return None
@@ -424,12 +494,24 @@ PUBLISH_STAGES = (
     ('flushing', 'Flushing buffers'),
     ('signing', 'Signing manifest'),
     ('gc', 'Garbage collection'),
+    ('gc_marking', 'GC: marking unreferenced objects'),
+    ('gc_pruning', 'GC: pruning excluded subtrees'),
+    ('gc_sweeping', 'GC: sweeping unreferenced objects'),
+    ('gc_finishing', 'GC: finishing'),
     ('remounting', 'Remounting'),
 )
 PUBLISH_STAGE_ORDER = dict((name, i) for i, (name, _) in enumerate(PUBLISH_STAGES))
 
 # The start of the stdout line that begins each stage (cvmfs_server_publish.sh, swissknife_sync.cc,
 # sync_mediator.cc).  Other lines are passed through and otherwise ignored.
+#
+# Automatic garbage collection (GC) runs inside the publish, between signing and remounting.  It
+# starts with "Running automatic garbage collection" (stage gc), then `cvmfs_swissknife gc` prints
+# one "  --> ..." line per phase (garbage_collector_impl.h, the same from CVMFS 2.9 to 2.13; the
+# pruning phase is newer and only for partial replicas): marking walks every catalog of every kept
+# revision and is the long part, sweeping deletes, and after "done garbage collecting" the shell
+# records last_gc in .cvmfs_status.json (gc_finishing).  A sync that runs older code, and databases
+# written by it, only have gc for the whole collection.
 #
 # Matching is deliberately loose, so that older and newer CVMFS releases work: lines are compared
 # in lower case, after leading dots and whitespace, bracketed tags such as "[INFO]" and a
@@ -454,10 +536,26 @@ PUBLISH_MARKERS = (
     ('signing new manifest', 'signing'),
     ('running automatic garbage collection', 'gc'),
     ('running garbage collection', 'gc'),
+    ('--> marking unreferenced', 'gc_marking'),
+    ('--> pruning excluded', 'gc_pruning'),
+    ('--> sweeping unreferenced', 'gc_sweeping'),
+    ('--> done garbage collecting', 'gc_finishing'),
     ('remounting newly created repository revision', 'remounting'),
     ('forcing remount', 'remounting'),
 )
+# The GC stages, in order.  gc alone (older code) stands for the whole collection.
+GC_STAGES = ('gc', 'gc_marking', 'gc_pruning', 'gc_sweeping', 'gc_finishing')
+
+
+def is_gc_stage(name):
+    """True for a stage of the automatic garbage collection (including future gc_* stages)."""
+    return bool(name) and (name == 'gc' or name.startswith('gc_'))
+
+
 _MARKER_PREFIX_RE = re.compile(r'^(?:\[[^\]]*\]\s*)*(?:(?:cvmfs_)?swissknife(?:\s+sync)?\s*:\s*)?')
+
+
+_ARROW_RE = re.compile(r'^-+>\s*')
 
 
 def publish_stage_of(line):
@@ -465,6 +563,7 @@ def publish_stage_of(line):
     if isinstance(line, bytes):
         line = line.decode('utf-8', 'replace')
     text = _MARKER_PREFIX_RE.sub('', line.strip().lstrip('.').strip().lower(), count=1)
+    text = _ARROW_RE.sub('--> ', text, count=1)
     for prefix, stage in PUBLISH_MARKERS:
         if text.startswith(prefix):
             return stage
@@ -629,13 +728,133 @@ class _PassThrough(object):
             self.broken = True
 
 
-def run_publish(argv, recorder=None, out=None, clock=time.time, poll_seconds=5.0):
+class ProcIOSampler(object):
+    """Bytes read and written so far (rchar + wchar in /proc/<pid>/io) by a process and every
+    process it started, for publish stages that print nothing for a long time (GC marking).
+
+    Each process's counters are kept as last seen, so the total never drops when one exits (what
+    a process moves between the last reading and its exit is not counted).  Processes are told
+    apart by pid and start time, so a reused pid is a new process.  Best effort: the first error
+    that is not a process exiting under us (no /proc, no permission to read a process's io) turns
+    the sampler off for good, and sample() returns None from then on.  `root` is the /proc mount
+    (tests use a fake one).
+    """
+
+    def __init__(self, pid, root='/proc', interval=PUBLISH_IO_SAMPLE_SECONDS, clock=time.monotonic):
+        self.pid = pid
+        self.root = root
+        self.interval = interval
+        self._clock = clock
+        self._seen = {}         # (pid, start time) -> rchar + wchar as last read
+        self._last_at = None
+        self.total = None
+        self.enabled = True
+
+    def maybe_sample(self):
+        """The total, read again when the last reading is at least `interval` old."""
+        if not self.enabled:
+            return None
+        now = self._clock()
+        if self._last_at is None or now - self._last_at >= self.interval:
+            self._last_at = now
+            self.sample()
+        return self.total
+
+    def sample(self):
+        if not self.enabled:
+            return None
+        try:
+            stats = self._stats()
+            if self.pid not in stats:
+                return self.total       # already exited: keep what was counted
+            children = {}
+            for pid, (ppid, _) in stats.items():
+                children.setdefault(ppid, []).append(pid)
+            todo, tree = [self.pid], []
+            while todo:
+                pid = todo.pop()
+                tree.append(pid)
+                todo.extend(children.get(pid, ()))
+            for pid in tree:
+                moved = self._io(pid)
+                if moved is not None:
+                    self._seen[(pid, stats[pid][1])] = moved
+            self.total = sum(self._seen.values())
+            return self.total
+        except Exception:
+            self.enabled = False
+            self.total = None
+            return None
+
+    def _stats(self):
+        """{pid: (parent pid, start time)} of every process in root."""
+        stats = {}
+        for name in os.listdir(self.root):
+            if not name.isdigit():
+                continue
+            try:
+                with open(os.path.join(self.root, name, 'stat'), 'rb') as fp:
+                    text = fp.read().decode('ascii', 'replace')
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            # "pid (comm) state ppid ...": comm may hold spaces and parentheses, so split after the
+            # last ")".  Field 22 (the 20th after comm) is the start time.
+            fields = text[text.rindex(')') + 2:].split()
+            stats[int(name)] = (int(fields[1]), fields[19] if len(fields) > 19 else '')
+        return stats
+
+    def _io(self, pid):
+        try:
+            with open(os.path.join(self.root, str(pid), 'io'), 'rb') as fp:
+                text = fp.read().decode('ascii', 'replace')
+        except (FileNotFoundError, ProcessLookupError):
+            return None     # exited since the listing
+        values = {}
+        for line in text.splitlines():
+            key, _, value = line.partition(':')
+            values[key.strip()] = value.strip()
+        return int(values['rchar']) + int(values['wchar'])
+
+
+def _drain_after_exit(proc, fd, sink, parse, pause=0.05):
+    """Read the rest of the child's output: while it runs, keep reading (it may be blocked on a
+    full pipe); once it has exited, take only what is already in the pipe and stop.
+
+    cvmfs_server can exit while a process it started still holds stdout open.  Waiting for EOF
+    then would hang the sync, where os.system() used to return as soon as cvmfs_server exited.
+    The pipe is read without blocking, so this never waits on anyone but the child.
+    """
+    flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+    fcntl.fcntl(fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+    after_exit = 0
+    while after_exit < 4096:    # bounded, in case something keeps writing after the child exited
+        exited = proc.poll() is not None
+        try:
+            data = os.read(fd, 65536)
+        except BlockingIOError:
+            if exited:
+                return          # EAGAIN and the child is gone: nothing more to wait for
+            time.sleep(pause)
+            continue
+        if not data:
+            return              # EOF
+        sink.write(data)
+        parse(data)
+        if exited:
+            after_exit += 1
+
+
+def run_publish(argv, recorder=None, out=None, clock=time.time, poll_seconds=5.0, io_root='/proc'):
     """Run `cvmfs_server publish` (argv), passing its stdout through unchanged, and report its
     stages to recorder (publish_stage, publish_progress, publish_done).
 
     stderr is inherited.  Returns the status os.system() would have returned (0 on success).
     The child is always waited for, also on an exception or a signal.  Following the output is
     best effort: if the parser or the recorder fails, the output is still passed through.
+
+    For a recorder that takes it (follows_io), the I/O of cvmfs_server and its descendants is read
+    from io_root at most every PUBLISH_IO_SAMPLE_SECONDS (see ProcIOSampler) and reported with the
+    progress, so a publish that prints nothing can still be seen moving.
     """
     try:
         proc = subprocess.Popen(argv, stdout=subprocess.PIPE, bufsize=0)
@@ -646,6 +865,10 @@ def run_publish(argv, recorder=None, out=None, clock=time.time, poll_seconds=5.0
     sink = _PassThrough(out)
     parser = PublishOutputParser(clock=clock)
     follow = [recorder is not None]
+    io = None
+    if recorder is not None and getattr(recorder, 'enabled', False) is True \
+            and getattr(recorder, 'follows_io', False) is True:
+        io = ProcIOSampler(proc.pid, root=io_root)
 
     def report(entered=(), done=False):
         if not follow[0]:
@@ -653,7 +876,11 @@ def run_publish(argv, recorder=None, out=None, clock=time.time, poll_seconds=5.0
         try:
             for stage in entered:
                 recorder.publish_stage(stage)
-            recorder.publish_progress(parser.items_done, parser.last_output_at)
+            moved = io.maybe_sample() if io is not None else None
+            if moved is None:
+                recorder.publish_progress(parser.items_done, parser.last_output_at)
+            else:
+                recorder.publish_progress(parser.items_done, parser.last_output_at, io_bytes=moved)
             if done:
                 recorder.publish_done()
         except Exception:
@@ -673,6 +900,8 @@ def run_publish(argv, recorder=None, out=None, clock=time.time, poll_seconds=5.0
             while True:
                 ready, _, _ = select.select([fd], [], [], poll_seconds)
                 if not ready:
+                    if proc.poll() is not None:
+                        break       # exited, but something it started still holds stdout open
                     report()        # keeps "last output" honest during a quiet stage
                     continue
                 data = os.read(fd, 65536)
@@ -680,15 +909,14 @@ def run_publish(argv, recorder=None, out=None, clock=time.time, poll_seconds=5.0
                     break
                 sink.write(data)
                 report(parse(data))
+                if proc.poll() is not None:
+                    break           # see _drain_after_exit: never wait for a grandchild's EOF
         finally:
             # Drain whatever is left so the child never blocks on a full pipe, then reap it.
             try:
-                while True:
-                    data = os.read(fd, 65536)
-                    if not data:
-                        break
-                    sink.write(data)
-                    parse(data)
+                # The stages in what is left count too: a publish that ends quickly often leaves its
+                # last lines (tagging, signing, remounting) for here.
+                _drain_after_exit(proc, fd, sink, lambda data: report(parse(data)))
             except OSError:
                 pass
             proc.stdout.close()
@@ -773,8 +1001,11 @@ class StatusRecorder(object):
         self._phases_ran = []
         self._v2 = False            # the database has the schema 2 columns and tables
         self._pub = None            # the publish being followed: {'stage', 'started', 'image'}
-        self._pub_written = None    # (items_done, last_output_at) as last written
+        self._pub_written = None    # (items_done, last_output_at, io_bytes) as last written
         self._pub_written_at = None
+
+    # run_publish() reads the publish's I/O for recorders that say they take it.
+    follows_io = True
 
     @property
     def enabled(self):
@@ -858,7 +1089,11 @@ class StatusRecorder(object):
         table, key, value = self._publish_target()
         self._conn.execute(
             "UPDATE {0} SET pub_stage = NULL, pub_stage_started_at = NULL, pub_last_output_at = NULL, "
-            "pub_items_done = NULL WHERE {1} = ?".format(table, key), (value,))
+            "pub_items_done = NULL, pub_items_changed_at = NULL, pub_io_bytes = NULL, "
+            "pub_io_changed_at = NULL WHERE {1} = ?".format(table, key), (value,))
+        self._conn.execute(
+            "DELETE FROM publish_samples WHERE run_id = ? AND image_run_id IS ?",
+            (self.run_id, self._pub['image']))
         self._pub = None
         self._pub_written = None
         self._pub_written_at = None
@@ -891,6 +1126,8 @@ class StatusRecorder(object):
 
         # Any run still marked running was killed; close it out.
         stale = [row[0] for row in conn.execute("SELECT run_id FROM runs WHERE state = 'running'")]
+        if self._v2:
+            conn.execute("DELETE FROM publish_samples")     # only ever needed by a live publish
         for run_id in stale:
             last = conn.execute(
                 "SELECT MAX(COALESCE(finished_at, phase_started_at, started_at)) "
@@ -1090,7 +1327,8 @@ class StatusRecorder(object):
         if self._pub is not None and self._pub['image'] != self._image_id:
             self._finish_publish(now)   # left over from an image that ended
         if self._pub is None:
-            self._pub = {'stage': None, 'started': None, 'image': self._image_id}
+            self._pub = {'stage': None, 'started': None, 'image': self._image_id,
+                         'items': 0, 'io': None, 'sampled_at': None}
         if self._pub['stage'] == name:
             return
         self._finish_stage(now)
@@ -1100,25 +1338,57 @@ class StatusRecorder(object):
         self._conn.execute(
             "UPDATE {0} SET pub_stage = ?, pub_stage_started_at = ? WHERE {1} = ?".format(table, key),
             (name, now, value))
+        self._sample(now)   # the start of a stage is the start of its rate
         self._commit()
 
+    def _sample(self, now):
+        """Store (now, stage, items, io) for the publish in progress, and forget samples that are
+        older than any window needs."""
+        pub = self._pub
+        self._conn.execute(
+            "INSERT INTO publish_samples (run_id, image_run_id, t, stage, items_done, io_bytes) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (self.run_id, pub['image'], now, pub['stage'], pub['items'], pub['io']))
+        self._conn.execute(
+            "DELETE FROM publish_samples WHERE run_id = ? AND image_run_id IS ? AND t < ?",
+            (self.run_id, pub['image'], now - KEEP_PUBLISH_SAMPLES_SECONDS))
+        pub['sampled_at'] = now
+
     @_best_effort
-    def publish_progress(self, items_done, last_output_at, force=False):
-        """Items processed so far and the time of the publish's last output.  Throttled: written
-        at most every PUBLISH_PROGRESS_SECONDS, and only when something changed."""
+    def publish_progress(self, items_done, last_output_at, force=False, io_bytes=None):
+        """Items processed so far, the time of the publish's last output and, when known, the
+        bytes read and written by cvmfs_server and its descendants so far.  Throttled: written at
+        most every PUBLISH_PROGRESS_SECONDS, and only when something changed; a sample for the
+        rate is kept at most every PUBLISH_SAMPLE_SECONDS."""
         if not self._active() or self._pub is None:
             return
         now = self._clock()
-        values = (items_done or None, last_output_at)
+        pub = self._pub
+        values = (items_done or None, last_output_at, io_bytes)
         if values == self._pub_written:
             return
         if not force and self._pub_written_at is not None \
                 and now - self._pub_written_at < PUBLISH_PROGRESS_SECONDS:
             return
+        if items_done and items_done > pub.get('items', 0):
+            pub['items'] = items_done
+            pub['items_at'] = now
+        if io_bytes is not None and (pub.get('io') is None or io_bytes > pub['io']):
+            if io_bytes > (pub.get('io') or 0):
+                pub['io_at'] = now
+            pub['io'] = io_bytes
         table, key, value = self._publish_target()
-        self._conn.execute(
-            "UPDATE {0} SET pub_items_done = ?, pub_last_output_at = ? WHERE {1} = ?".format(table, key),
-            values + (value,))
+        if self._v2:
+            self._conn.execute(
+                "UPDATE {0} SET pub_items_done = ?, pub_last_output_at = ?, pub_items_changed_at = ?, "
+                "pub_io_bytes = ?, pub_io_changed_at = ? WHERE {1} = ?".format(table, key),
+                (values[0], last_output_at, pub.get('items_at'), pub.get('io'), pub.get('io_at'), value))
+            if pub.get('sampled_at') is None or now - pub['sampled_at'] >= PUBLISH_SAMPLE_SECONDS:
+                self._sample(now)
+        else:
+            self._conn.execute(
+                "UPDATE {0} SET pub_items_done = ?, pub_last_output_at = ? WHERE {1} = ?".format(table, key),
+                (values[0], last_output_at, value))
         self._commit()
         self._pub_written = values
         self._pub_written_at = now
@@ -1218,6 +1488,10 @@ def prune(conn, now=None, keep_unchanged_days=3, keep_changes_days=365, keep_ent
         cur = conn.execute("DELETE FROM publish_stages WHERE started_at < ?",
                            (now - KEEP_PUBLISH_STAGES_DAYS * DAY,))
         deleted['publish_stages'] = cur.rowcount
+    if _has_table(conn, 'publish_samples'):
+        # The recorder deletes them when the publish ends; these are left by a killed sync.
+        cur = conn.execute("DELETE FROM publish_samples WHERE t < ?", (now - DAY,))
+        deleted['publish_samples'] = cur.rowcount
     conn.commit()
     return deleted
 
@@ -1284,7 +1558,83 @@ def _image_path(hint, phases):
     return None
 
 
-def _publish_info(conn, row, since, image_run_id=None, run_id=None, items_total=None):
+def _sample_before(samples, t, key):
+    """The last sample at or before t that has `key`, else the first one after (a shorter window)."""
+    best = None
+    for sample in samples:
+        if sample[key] is None:
+            continue
+        if sample['t'] <= t:
+            best = sample
+        elif best is None:
+            return sample
+        else:
+            break
+    return best
+
+
+def _publish_recent(conn, row, now, image_run_id, run_id, items_total):
+    """publish.recent: how much the publish moved lately, from the samples (schema 3), or None.
+
+    Items over the last PUBLISH_RATE_WINDOW_SECONDS (or since the stage began, when shorter) while
+    processing changes, with the rate and, when the size is known, the time left at that rate; bytes
+    of I/O over the last PUBLISH_IO_WINDOW_SECONDS; and when each last went up.
+    """
+    if not _has_table(conn, 'publish_samples'):
+        return None
+    if image_run_id is not None:
+        samples = conn.execute(
+            "SELECT t, stage, items_done, io_bytes FROM publish_samples WHERE image_run_id = ? "
+            "ORDER BY t, id", (image_run_id,)).fetchall()
+    else:
+        samples = conn.execute(
+            "SELECT t, stage, items_done, io_bytes FROM publish_samples WHERE run_id = ? "
+            "AND image_run_id IS NULL ORDER BY t, id", (run_id,)).fetchall()
+    recent = {}
+    stage = _col(row, 'pub_stage')
+    stage_start = _col(row, 'pub_stage_started_at')
+    items_now = _col(row, 'pub_items_done') or 0
+    if stage == 'processing' and samples and stage_start is not None:
+        start = max(now - PUBLISH_RATE_WINDOW_SECONDS, stage_start)
+        base = _sample_before([r for r in samples if r['t'] >= stage_start], start, 'items_done')
+        if base is not None:
+            window = max(0.0, now - base['t'])
+            items = max(0, items_now - (base['items_done'] or 0))
+            recent['items'] = items
+            recent['window_s'] = _round(window, 0)
+            if window >= 120:
+                rate = items / window
+                recent['items_per_min'] = _round(rate * 60)
+                changed = _col(row, 'pub_items_changed_at')
+                # No time left "at this rate" once the count has stopped: the rate is history then.
+                if items_total and rate > 0 and items_now < items_total and changed is not None \
+                        and now - changed < STUCK_QUIET_SECONDS:
+                    recent['eta_s'] = _round((items_total - items_now) / rate, 0)
+    if _col(row, 'pub_items_changed_at') is not None:
+        recent['items_changed_at'] = _iso(_col(row, 'pub_items_changed_at'))
+    io_now = _col(row, 'pub_io_bytes')
+    if io_now is not None:
+        base = _sample_before(samples, now - PUBLISH_IO_WINDOW_SECONDS, 'io_bytes')
+        if base is not None:
+            recent['io_bytes'] = max(0, io_now - base['io_bytes'])
+            recent['io_window_s'] = _round(max(0.0, now - base['t']), 0)
+        if _col(row, 'pub_io_changed_at') is not None:
+            recent['io_changed_at'] = _iso(_col(row, 'pub_io_changed_at'))
+    return recent or None
+
+
+def _last_movement(row):
+    """(time, kind) of the publish's latest sign of life: output, items or I/O, or (None, None)."""
+    best = (None, None)
+    for column, kind in (('pub_last_output_at', 'output'), ('pub_items_changed_at', 'items'),
+                         ('pub_io_changed_at', 'io')):
+        value = _col(row, column)
+        if value is not None and (best[0] is None or value >= best[0]):
+            best = (value, kind)
+    return best
+
+
+def _publish_info(conn, row, since, image_run_id=None, run_id=None, items_total=None, now=None):
     """current.publish: the stage of the publish in progress, from an image_runs or runs row with
     the schema 2 pub_* columns, and the stages already finished.  None when not publishing."""
     stage = _col(row, 'pub_stage')
@@ -1302,13 +1652,33 @@ def _publish_info(conn, row, since, image_run_id=None, run_id=None, items_total=
     if _has_table(conn, 'publish_stages'):
         if image_run_id is not None:
             rows = conn.execute(
-                "SELECT stage, seconds FROM publish_stages WHERE image_run_id = ? AND started_at >= ? "
+                "SELECT stage, started_at, seconds FROM publish_stages WHERE image_run_id = ? AND started_at >= ? "
                 "ORDER BY started_at, id", (image_run_id, since or 0))
         else:
             rows = conn.execute(
-                "SELECT stage, seconds FROM publish_stages WHERE run_id = ? AND image_run_id IS NULL "
+                "SELECT stage, started_at, seconds FROM publish_stages WHERE run_id = ? AND image_run_id IS NULL "
                 "AND started_at >= ? ORDER BY started_at, id", (run_id, since or 0))
+        rows = rows.fetchall()
         info['stages'] = [{'name': r['stage'], 'seconds': _round(r['seconds'])} for r in rows]
+    else:
+        rows = []
+    if is_gc_stage(stage):
+        # When the garbage collection began: its first finished stage, else the current one.
+        # Only GC stages after the last non-GC stage count (an earlier, failed publish of the same
+        # image may have had its own).
+        started = _col(row, 'pub_stage_started_at')
+        for r in reversed(rows):
+            if not is_gc_stage(r['stage']):
+                break
+            started = r['started_at']
+        info['gc_started_at'] = _iso(started)
+    if now is not None:
+        recent = _publish_recent(conn, row, now, image_run_id, run_id, items_total)
+        if recent:
+            info['recent'] = recent
+    moved_at, _ = _last_movement(row)
+    if moved_at is not None:
+        info['last_movement_at'] = _iso(moved_at)
     return info
 
 
@@ -1333,6 +1703,240 @@ def _publish_stage_stats(conn, now, seconds=7 * DAY):
                           'max_s': _round(max(values)),
                           'total_s': _round(sum(values), 0)})
     return out
+
+
+def gc_history(conn, limit=GC_HISTORY_KEEP):
+    """The garbage collections that completed, newest first, from the recorded publish stages.
+
+    A collection completed when its publish went on from a GC stage to remounting: CVMFS aborts
+    the publish when GC fails, and a sync that is killed never records the stage.  Each item has
+    started_at, finished_at (epoch seconds), seconds and phases [(stage, seconds), ...].  Stages
+    are kept KEEP_PUBLISH_STAGES_DAYS, so older collections are not known.
+    """
+    if not _has_table(conn, 'publish_stages'):
+        return []
+    groups = conn.execute(
+        "SELECT DISTINCT run_id, image_run_id FROM publish_stages "
+        "WHERE stage = 'gc' OR stage LIKE 'gc\\_%' ESCAPE '\\'").fetchall()
+    done = []
+    for group in groups:
+        if group['image_run_id'] is not None:
+            rows = conn.execute(
+                "SELECT stage, started_at, seconds FROM publish_stages WHERE image_run_id = ? "
+                "ORDER BY started_at, id", (group['image_run_id'],))
+        else:
+            rows = conn.execute(
+                "SELECT stage, started_at, seconds FROM publish_stages WHERE run_id = ? "
+                "AND image_run_id IS NULL ORDER BY started_at, id", (group['run_id'],))
+        gc = None
+        for row in rows:
+            if is_gc_stage(row['stage']):
+                if gc is None:
+                    gc = {'started_at': row['started_at'], 'phases': []}
+                gc['phases'].append((row['stage'], row['seconds']))
+            elif row['stage'] == 'remounting' and gc is not None:
+                gc['finished_at'] = row['started_at']
+                gc['seconds'] = sum(sec for _, sec in gc['phases'])
+                done.append(gc)
+                gc = None
+            else:
+                gc = None   # another publish began, or the stages are out of order
+    done.sort(key=lambda g: g['finished_at'], reverse=True)
+    return done[:limit]
+
+
+_LAPSE_RE = re.compile(r'^\s*(\d+)\s*(second|sec|minute|min|hour|day|week|fortnight)s?\s+ago\s*$', re.I)
+_LAPSE_UNIT = {'second': 1, 'sec': 1, 'minute': 60, 'min': 60, 'hour': 3600, 'day': DAY,
+               'week': 7 * DAY, 'fortnight': 14 * DAY}
+
+
+def lapse_seconds(text):
+    """Seconds in a CVMFS_AUTO_GC_LAPSE such as "1 day ago" or "12 hours ago", else None.
+
+    Only the simple "N unit(s) ago" form is understood (GNU date accepts much more: months and
+    years have no fixed length, so they are not converted).
+    """
+    match = _LAPSE_RE.match(text or '')
+    if not match:
+        return None
+    return int(match.group(1)) * _LAPSE_UNIT[match.group(2).lower()]
+
+
+_MONTHS = dict((name, i + 1) for i, name in enumerate(
+    ('jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec')))
+_DATE_UTC_RE = re.compile(
+    r'^\s*(?:[A-Za-z]{3},?\s+)?([A-Za-z]{3})\s+(\d{1,2})\s+(\d{1,2}):(\d{2}):(\d{2})\s+'
+    r'(?:UTC|GMT|Z)\s+(\d{4})\s*$')
+
+
+def parse_date_utc(text):
+    """Epoch seconds from `date --utc` output in the C locale ("Sat Dec 12 12:13:19 UTC 2026"),
+    else None.  Parsed by hand: strptime would follow the locale of the exporter."""
+    match = _DATE_UTC_RE.match(text or '')
+    if not match:
+        return None
+    month = _MONTHS.get(match.group(1).lower())
+    if month is None:
+        return None
+    year, day = int(match.group(6)), int(match.group(2))
+    hour, minute, second = int(match.group(3)), int(match.group(4)), int(match.group(5))
+    if not (1 <= day <= calendar.monthrange(year, month)[1] and hour < 24 and minute < 60 and second < 61):
+        return None
+    return calendar.timegm((year, month, day, hour, minute, second, 0, 0, 0))
+
+
+def parse_server_conf(text):
+    """KEY=value lines of a CVMFS server.conf as a dict.  Not run as shell: quotes around the
+    value are removed, comments and anything that is not a plain assignment are ignored."""
+    conf = {}
+    for line in (text or '').splitlines():
+        line = line.strip()
+        if not line or line.startswith('#'):
+            continue
+        if line.startswith('export '):
+            line = line[len('export '):].strip()
+        key, sep, value = line.partition('=')
+        key = key.strip()
+        if not sep or not re.match(r'^[A-Za-z_][A-Za-z0-9_]*$', key):
+            continue
+        value = value.strip()
+        if value[:1] in ('"', "'"):
+            end = value.find(value[0], 1)
+            value = value[1:end] if end > 0 else value[1:]
+        else:
+            value = value.split(' #', 1)[0].strip()
+        conf[key] = value
+    return conf
+
+
+def _default_read_file(path):
+    with open(path, 'rb') as fp:
+        return fp.read(1 << 20)
+
+
+def _default_fetch(url, timeout):
+    import urllib.request
+    with urllib.request.urlopen(url, timeout=timeout) as resp:
+        return resp.read(1 << 20)
+
+
+def read_gc_config(repository, server_conf=None, read_file=None, fetch=None, timeout=GC_STATUS_TIMEOUT):
+    """What the repository's configuration says about automatic garbage collection, best effort.
+
+    Reads server_conf (default /etc/cvmfs/repositories.d/<repository>/server.conf) and
+    .cvmfs_status.json, where CVMFS records the end of the last successful collection (last_gc).
+    Like cvmfs_server, that file is read from the local upstream storage when there is one, else
+    from $CVMFS_STRATUM0 over HTTP (the other is tried when the first fails).  read_file(path) and
+    fetch(url, timeout) return bytes; tests replace them.  Never raises: what could not be read is
+    left out and `errors` says why.
+    """
+    read_file = read_file or _default_read_file
+    fetch = fetch or _default_fetch
+    out = {'errors': []}
+    try:
+        path = server_conf or '/etc/cvmfs/repositories.d/%s/server.conf' % repository
+        try:
+            conf = parse_server_conf(read_file(path).decode('utf-8', 'replace'))
+        except Exception as exc:
+            out['errors'].append('server.conf: %s' % sanitize_error(exc, 120))
+            return out
+        auto = conf.get('CVMFS_AUTO_GC')
+        out['enabled'] = auto == 'true' if auto is not None else False
+        lapse = conf.get('CVMFS_AUTO_GC_LAPSE') or None
+        out['lapse_default'] = lapse is None
+        out['lapse'] = lapse or DEFAULT_AUTO_GC_LAPSE
+        if conf.get('CVMFS_AUTO_GC_TIMESPAN'):
+            out['timespan'] = conf['CVMFS_AUTO_GC_TIMESPAN']
+
+        sources = []
+        upstream = conf.get('CVMFS_UPSTREAM_STORAGE') or ''
+        if upstream.startswith('local,'):
+            parts = upstream.split(',')
+            if len(parts) >= 3 and parts[2]:
+                sources.append(('file', os.path.join(parts[2], '.cvmfs_status.json')))
+        if conf.get('CVMFS_STRATUM0', '').startswith(('http://', 'https://')):
+            sources.append(('url', conf['CVMFS_STRATUM0'].rstrip('/') + '/.cvmfs_status.json'))
+        for kind, where in sources:
+            try:
+                raw = read_file(where) if kind == 'file' else fetch(where, timeout)
+                status = json.loads(raw.decode('utf-8', 'replace'))
+                last = status.get('last_gc') if isinstance(status, dict) else None
+            except Exception as exc:
+                out['errors'].append('.cvmfs_status.json (%s): %s' % (kind, sanitize_error(exc, 120)))
+                continue
+            out['status_read'] = True
+            if isinstance(last, str) and last.strip():
+                parsed = parse_date_utc(last)
+                if parsed is not None:
+                    out['last_gc'] = parsed
+                else:
+                    out['last_gc_raw'] = last.strip()[:64]
+            break
+        if not sources:
+            out['errors'].append('.cvmfs_status.json: no local upstream or CVMFS_STRATUM0 in server.conf')
+    except Exception as exc:     # never let this break the export
+        out['errors'].append(sanitize_error(exc, 120))
+    return out
+
+
+def _stuck_or_slow(current, row, now):
+    """A publish past its threshold: possibly stuck only when nothing has moved for
+    STUCK_QUIET_SECONDS, else slow (current.slow, with what moved).  Without any movement signal
+    (older data) the time rule stands."""
+    moved_at, kind = _last_movement(row)
+    if moved_at is None:
+        return
+    quiet = max(0.0, now - moved_at)
+    if quiet < STUCK_QUIET_SECONDS:
+        current['possibly_stuck'] = False
+        current['slow'] = {'reason': kind, 'last_movement_at': _iso(moved_at)}
+    else:
+        current['quiet_s'] = _round(quiet, 0)
+
+
+def _gc_threshold(last_seconds):
+    """The "possibly stuck" limit for a running garbage collection (see GC_STUCK_FACTOR)."""
+    if last_seconds:
+        return max(STUCK_MIN_SECONDS, GC_STUCK_FACTOR * last_seconds)
+    return GC_STUCK_NO_HISTORY_SECONDS
+
+
+def _gc_summary(history, config, current_publish, now):
+    """status.json `gc`: the configuration, the last collections and the one running, or None."""
+    gc = {}
+    if config:
+        for key in ('enabled', 'lapse', 'lapse_default', 'timespan'):
+            if key in config:
+                gc[key] = config[key]
+        if config.get('last_gc') is not None:
+            gc['last_finished_at'] = _iso(config['last_gc'])
+        elif config.get('last_gc_raw'):
+            gc['last_finished_raw'] = config['last_gc_raw']
+        lapse = lapse_seconds(config.get('lapse'))
+        if lapse:
+            gc['lapse_s'] = lapse
+        if config.get('enabled') and lapse and config.get('last_gc') is not None:
+            # Due on the first publish once last_gc is older than the lapse.
+            gc['next_due_at'] = _iso(config['last_gc'] + lapse)
+        elif config.get('enabled') and config.get('status_read') and 'last_gc' not in config \
+                and 'last_gc_raw' not in config:
+            gc['never_run'] = True   # no last_gc at all: due on the next publish
+    if history:
+        last = history[0]
+        gc['last_duration_s'] = _round(last['seconds'], 0)
+        gc['last_completed_at'] = _iso(last['finished_at'])
+        gc['last_phases'] = [{'name': name, 'seconds': _round(sec)} for name, sec in last['phases']]
+        gc['recent'] = [{'finished_at': _iso(g['finished_at']), 'duration_s': _round(g['seconds'], 0)}
+                        for g in history]
+    running = bool(current_publish and is_gc_stage(current_publish.get('stage')))
+    if running:
+        gc['running'] = True
+        gc['started_at'] = current_publish.get('gc_started_at') or current_publish.get('stage_started_at')
+        gc['stage'] = current_publish['stage']
+        gc['threshold_s'] = _round(_gc_threshold(history[0]['seconds'] if history else None), 0)
+    elif gc:
+        gc['running'] = False
+    return gc or None
 
 
 def _previous_completed_run(conn, before_run_id):
@@ -1514,8 +2118,12 @@ def _new_failures(conn, run_rows):
 
 def build_snapshot(conn, now=None, timer_interval=900, check_liveness=True,
                    repository='singularity.opensciencegrid.org',
-                   recent_limit=25, next_limit=10, runs_limit=15, failing_limit=20):
-    """Build the status.json document (a dict) from a database connection."""
+                   recent_limit=25, next_limit=10, runs_limit=15, failing_limit=20, gc_config=None):
+    """Build the status.json document (a dict) from a database connection.
+
+    gc_config is what read_gc_config() found (optional): with it, `gc` also says when the last
+    garbage collection finished and when the next one is due.
+    """
     now = now if now is not None else time.time()
     snap = {
         'schema': SNAPSHOT_SCHEMA,
@@ -1532,8 +2140,15 @@ def build_snapshot(conn, now=None, timer_interval=900, check_liveness=True,
         'runs': [],
         'stats': {},
     }
+    try:
+        history = gc_history(conn)
+    except sqlite3.Error:
+        history = []
     run = conn.execute("SELECT * FROM runs ORDER BY run_id DESC LIMIT 1").fetchone()
     if run is None:
+        gc = _gc_summary(history, gc_config, None, now)
+        if gc:
+            snap['gc'] = gc
         return snap
 
     run_id = run['run_id']
@@ -1597,7 +2212,7 @@ def build_snapshot(conn, now=None, timer_interval=900, check_liveness=True,
         current = {}
         if run['phase'] == 'cleanup':
             current = {'activity': 'cleanup', 'started_at': _iso(run['cleanup_started_at'])}
-            publish = _publish_info(conn, run, run['cleanup_started_at'], run_id=run_id)
+            publish = _publish_info(conn, run, run['cleanup_started_at'], run_id=run_id, now=now)
             if publish:
                 current['publish'] = publish
         elif current_entry is not None:
@@ -1635,7 +2250,7 @@ def build_snapshot(conn, now=None, timer_interval=900, check_liveness=True,
                     current['items_total'] = items_total
                 if img['phase'] == 'publish':
                     publish = _publish_info(conn, img, img['phase_started_at'], image_run_id=img['id'],
-                                            items_total=items_total)
+                                            items_total=items_total, now=now)
                     if publish:
                         current['publish'] = publish
                 if tags:
@@ -1646,13 +2261,23 @@ def build_snapshot(conn, now=None, timer_interval=900, check_liveness=True,
                 previous = _previous_build(conn, img['image'], exclude_id=img['id'])
                 if previous:
                     current['previous_build'] = previous
-                if img['phase_started_at'] is not None:
+                publish = current.get('publish')
+                gc_start = _parse_iso(publish.get('gc_started_at')) if publish else None
+                if gc_start is not None:
+                    # In garbage collection: the whole collection against the last one.
+                    threshold = _gc_threshold(history[0]['seconds'] if history else None)
+                    current['possibly_stuck'] = now - gc_start > threshold
+                    current['stuck_threshold_s'] = _round(threshold, 0)
+                    current['stuck_basis'] = 'gc'
+                elif img['phase_started_at'] is not None:
                     elapsed = now - img['phase_started_at']
                     threshold = STUCK_MIN_SECONDS
                     if img['phase'] == 'build' and previous and previous['build_s']:
                         threshold = max(threshold, 3 * previous['build_s'])
                     current['possibly_stuck'] = elapsed > threshold
                     current['stuck_threshold_s'] = _round(threshold, 0)
+                if current.get('possibly_stuck') and img['phase'] == 'publish':
+                    _stuck_or_slow(current, img, now)
 
             # What is next: a few more of this wildcard's tags, then later entries.
             upcoming = []
@@ -1705,6 +2330,8 @@ def build_snapshot(conn, now=None, timer_interval=900, check_liveness=True,
         snap['current'] = current or None
         if current.get('possibly_stuck'):
             sync['possibly_stuck'] = True
+        elif current.get('slow'):
+            sync['slow'] = True
 
     # -- idle: the next run processes the latest run's list in order ----------
     if not running:
@@ -1818,6 +2445,9 @@ def build_snapshot(conn, now=None, timer_interval=900, check_liveness=True,
     if publish_stages:
         stats['publish_stages_7d'] = publish_stages
     snap['stats'] = stats
+    gc = _gc_summary(history, gc_config, (snap['current'] or {}).get('publish') if running else None, now)
+    if gc:
+        snap['gc'] = gc
     return snap
 
 
