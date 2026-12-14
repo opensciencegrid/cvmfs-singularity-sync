@@ -1705,6 +1705,43 @@ def _publish_stage_stats(conn, now, seconds=7 * DAY):
     return out
 
 
+def _slowest_publishes(conn, now, seconds=7 * DAY, limit=5):
+    """stats.slowest_publishes_7d: the image publishes that took longest, without garbage collection.
+
+    CVMFS runs its automatic garbage collection inside a publish, about once a day, and on a big
+    repository it takes hours.  Ranked by total time, those publishes would always come first, for
+    a reason that has nothing to do with the image.  So each publish is ranked by its own time,
+    publish_s minus the seconds of its GC stages, and the GC is reported apart (gc_s).  A publish
+    without recorded stages (a database from before schema 2) counts with publish_s as it is.  The
+    publish at the end of a run's cleanup has no image and is left out.
+    """
+    gc_sql = 'NULL'
+    if _has_table(conn, 'publish_stages'):
+        gc_sql = ("(SELECT SUM(s.seconds) FROM publish_stages s WHERE s.image_run_id = r.id "
+                  "AND (s.stage = 'gc' OR s.stage LIKE 'gc\\_%' ESCAPE '\\'))")
+    rows = conn.execute(
+        "SELECT * FROM (SELECT r.*, COALESCE({0}, 0) AS gc_total FROM image_runs r "
+        "               WHERE r.outcome IN ('built', 'relinked') AND r.finished_at >= ? "
+        "               AND r.publish_s IS NOT NULL) "
+        "ORDER BY MAX(publish_s - gc_total, 0) DESC, finished_at DESC, id DESC LIMIT ?".format(gc_sql),
+        (now - seconds, limit)).fetchall()
+    out = []
+    for r in rows:
+        gc = r['gc_total'] or 0.0
+        item = {'image': r['image'], 'outcome': r['outcome'],
+                'publish_s': _round(max(0.0, r['publish_s'] - gc), 0),
+                'finished_at': _iso(r['finished_at'])}
+        if _round(gc, 0):
+            item['gc_s'] = _round(gc, 0)
+        if r['compressed_bytes'] is not None:
+            item['compressed_bytes'] = r['compressed_bytes']
+        items_total = _col(r, 'items_total')
+        if items_total:
+            item['items_total'] = items_total
+        out.append(item)
+    return out
+
+
 def gc_history(conn, limit=GC_HISTORY_KEEP):
     """The garbage collections that completed, newest first, from the recorded publish stages.
 
@@ -2411,6 +2448,7 @@ def build_snapshot(conn, now=None, timer_interval=900, check_liveness=True,
             "SELECT image, build_s, finished_at, compressed_bytes FROM image_runs "
             "WHERE outcome = 'built' AND finished_at >= ? AND build_s IS NOT NULL "
             "ORDER BY build_s DESC LIMIT 5", (now - 7 * DAY,))]
+    stats['slowest_publishes_7d'] = _slowest_publishes(conn, now)
     stats['most_rebuilt_30d'] = [
         {'image': r['image'], 'builds': r['n']}
         for r in conn.execute(

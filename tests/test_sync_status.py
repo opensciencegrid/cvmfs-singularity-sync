@@ -446,6 +446,142 @@ class RecorderTest(Base):
         self.assertEqual(daily[-1]['built'], 1)
 
 
+HOUR = 3600
+# A full automatic garbage collection inside a publish: 3h 42m 7s in all.
+GC = [('gc', 2), ('gc_marking', 3 * HOUR), ('gc_sweeping', 40 * 60), ('gc_finishing', 125)]
+
+
+class SlowestPublishesTest(Base):
+    """stats.slowest_publishes_7d: the slowest publishes of the last 7 days, ranked by the image's
+    own publish time, without the garbage collection that CVMFS ran inside some of them."""
+
+    def publish(self, rec, image, outcome, stages, build=None, size=None, items=None):
+        """One image whose publish goes through `stages` [(name, seconds)], as the sync drives it."""
+        rec.image_start(image)
+        rec.attempt(1)
+        rec.phase('manifest')
+        self.clock.tick(1)
+        rec.phase_done()
+        rec.info(image_hash='sha256:%s' % image, compressed_bytes=size, items_total=items)
+        if build is not None:
+            rec.phase('build')
+            self.clock.tick(build)
+            rec.phase_done()
+        rec.note(outcome)
+        rec.phase('publish')
+        for name, seconds in stages:
+            rec.publish_stage(name)
+            self.clock.tick(seconds)
+        rec.publish_done()
+        rec.phase_done()
+        rec.image_end(0)
+
+    def slowest(self):
+        return self.snapshot()['stats']['slowest_publishes_7d']
+
+    def test_ranked_without_garbage_collection(self):
+        rec = self.recorder()
+        rec.start_run('list', ['a:1', 'b:1'])
+        rec.entry(0)
+        self.publish(rec, HUB + '/org/a:1', 'built', [('processing', 600), ('signing', 1)], build=50,
+                     size=9000, items=64547)
+        rec.entry(1)
+        # Longer in all, but most of it was garbage collection.
+        self.publish(rec, HUB + '/org/b:1', 'built', [('processing', 300)] + GC + [('remounting', 2)], build=40)
+        rec.finish_run(0)
+        rows = self.slowest()
+        self.assertEqual([r['image'] for r in rows], [HUB + '/org/a:1', HUB + '/org/b:1'])
+        a, b = rows
+        self.assertEqual(a, {'image': HUB + '/org/a:1', 'outcome': 'built', 'publish_s': 601,
+                             'finished_at': sync_status._iso(self.clock() - 300 - sum(s for _, s in GC) - 2 - 41),
+                             'compressed_bytes': 9000, 'items_total': 64547})
+        self.assertEqual(b['publish_s'], 302)                       # processing and remounting
+        self.assertEqual(b['gc_s'], sum(s for _, s in GC))
+        self.assertEqual(b['outcome'], 'built')
+
+    def test_gc_s_only_when_there_was_garbage_collection(self):
+        rec = self.recorder()
+        rec.start_run('list', ['a:1'])
+        rec.entry(0)
+        self.publish(rec, HUB + '/org/a:1', 'built', [('processing', 60)], build=5)
+        self.publish(rec, HUB + '/org/old:1', 'built', [('processing', 30), ('gc', 1200)], build=5)
+        rec.finish_run(0)
+        rows = {r['image']: r for r in self.slowest()}
+        self.assertNotIn('gc_s', rows[HUB + '/org/a:1'])
+        self.assertEqual(rows[HUB + '/org/old:1']['gc_s'], 1200)   # older code: one gc stage for all of it
+        self.assertEqual(rows[HUB + '/org/old:1']['publish_s'], 30)
+        # Unknown size and item count are left out rather than sent as null.
+        self.assertNotIn('compressed_bytes', rows[HUB + '/org/a:1'])
+        self.assertNotIn('items_total', rows[HUB + '/org/a:1'])
+
+    def test_relinks_are_included_and_the_cleanup_publish_is_not(self):
+        rec = self.recorder()
+        rec.start_run('list', ['a:1', 'b:1'])
+        rec.entry(0)
+        self.publish(rec, HUB + '/org/a:1', 'built', [('processing', 100)], build=900, size=10)
+        rec.entry(1)
+        self.publish(rec, HUB + '/org/b:latest', 'relinked', [('processing', 400)], size=20)
+        self.image(rec, HUB + '/org/c:1', 'unchanged')
+        rec.run_phase('cleanup')
+        rec.publish_stage('committing')                              # the publish at the end of the run
+        self.clock.tick(5000)
+        rec.publish_done()
+        rec.finish_run(0)
+        rows = self.slowest()
+        self.assertEqual([(r['image'], r['outcome'], r['publish_s']) for r in rows],
+                         [(HUB + '/org/b:latest', 'relinked', 400), (HUB + '/org/a:1', 'built', 100)])
+        self.assertEqual(rows[0]['compressed_bytes'], 20)
+
+    def test_window_and_limit(self):
+        rec = self.recorder()
+        rec.start_run('list', ['a:1'])
+        rec.entry(0)
+        self.publish(rec, HUB + '/org/old:1', 'built', [('processing', 9000)], build=1)
+        self.clock.tick(7 * 86400)
+        for n in range(7):
+            relink = n % 2 == 1
+            self.publish(rec, HUB + '/org/n:%d' % n, 'relinked' if relink else 'built', [('processing', 10 * (n + 1))],
+                         build=None if relink else 1)
+        rec.finish_run(0)
+        rows = self.slowest()
+        self.assertEqual([r['image'] for r in rows], [HUB + '/org/n:%d' % n for n in (6, 5, 4, 3, 2)])
+        self.assertEqual([r['publish_s'] for r in rows], [70, 60, 50, 40, 30])
+
+    def test_database_without_publish_stages(self):
+        # A database from before publish stages and item counts (schema 1): publish_s as it is.
+        import sqlite3
+        from test_publish_stages import V1_SCHEMA
+        conn = sqlite3.connect(self.db)
+        conn.executescript(V1_SCHEMA)
+        conn.commit()
+        conn.close()
+        with mock.patch.object(sync_status, 'migrate', lambda conn: []), \
+                mock.patch.object(sync_status, 'SCHEMA', V1_SCHEMA):
+            self.first_run()
+        rows = self.slowest()
+        self.assertEqual(rows, [
+            {'image': HUB + '/library/ubuntu:latest', 'outcome': 'built', 'publish_s': 20,
+             'finished_at': rows[0]['finished_at'], 'compressed_bytes': 5000},
+            {'image': HUB + '/org/tool:2.0', 'outcome': 'relinked', 'publish_s': 5,
+             'finished_at': rows[1]['finished_at']},
+        ])
+
+    def test_slowest_builds_is_unchanged(self):
+        # Pages from before this change read stats.slowest_builds_7d: same rows, same fields.
+        rec = self.recorder()
+        rec.start_run('list', ['a:1'])
+        rec.entry(0)
+        self.publish(rec, HUB + '/org/a:1', 'built', [('processing', 10)], build=100, size=7)
+        self.publish(rec, HUB + '/org/b:1', 'built', [('processing', 5000)] + GC, build=300)
+        self.publish(rec, HUB + '/org/c:1', 'relinked', [('processing', 9000)])
+        rec.finish_run(0)
+        builds = self.snapshot()['stats']['slowest_builds_7d']
+        self.assertEqual([(r['image'], r['build_s']) for r in builds], [(HUB + '/org/b:1', 300), (HUB + '/org/a:1', 100)])
+        self.assertEqual(set(builds[0]), {'image', 'build_s', 'finished_at', 'compressed_bytes'})
+        self.assertIsNone(builds[0]['compressed_bytes'])
+        self.assertEqual(builds[1]['compressed_bytes'], 7)
+
+
 class EntriesTest(Base):
     def entries(self, **kwargs):
         conn = sync_status.connect(self.db, readonly=True)
