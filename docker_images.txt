@@ -667,6 +667,8 @@ ghcr.io/mattgrayling/jax-snana:latest
 ghcr.io/nuclear-multimessenger-astronomy/survey-sim:latest
 # roman-slitless — Roman WFI prism and grism spectral extraction
 ghcr.io/skyportal/roman-slitless:latest
+# pypeit-4most — PypeIt reduction of 4MOST low-resolution spectra
+ghcr.io/mcoughlin/pypeit-4most:latest
 
 #intel
 intel/oneapi-hpckit
