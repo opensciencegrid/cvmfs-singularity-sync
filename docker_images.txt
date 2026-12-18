@@ -667,6 +667,8 @@ ghcr.io/mattgrayling/jax-snana:latest
 ghcr.io/nuclear-multimessenger-astronomy/survey-sim:latest
 # roman-slitless — Roman WFI prism and grism spectral extraction
 ghcr.io/skyportal/roman-slitless:latest
+# gw-speed-limit — Rapid gravitational-wave parameter estimation on CPUs and GPUs
+ghcr.io/speed-limits/gw-speed-limit:latest
 
 #intel
 intel/oneapi-hpckit
